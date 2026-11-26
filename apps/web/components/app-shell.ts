@@ -7,5 +7,5 @@ export function fallbackRole(value: unknown): Role | null {
 }
 
 export function roleHome(role: Role) {
-	return role === "USER" ? "/profile" : "/";
+	return role === "USER" ? "/profile" : "/dashboard";
 }

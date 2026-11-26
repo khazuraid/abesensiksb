@@ -76,6 +76,7 @@ type DeviceClaim = {
 
 const formatHistoryTime = (value: string | Date) =>
 	new Intl.DateTimeFormat("id-ID", {
+		timeZone: "Asia/Jakarta",
 		dateStyle: "medium",
 		timeStyle: "short",
 	}).format(new Date(value));
@@ -102,7 +103,9 @@ export default function DevicesPage() {
 		null,
 	);
 	const selectedDeviceId = selectedDevice?.id;
-	const today = new Date().toLocaleDateString("en-CA");
+	const today = new Date().toLocaleDateString("en-CA", {
+		timeZone: "Asia/Jakarta",
+	});
 	const [pullStartDate, setPullStartDate] = React.useState(today);
 	const [pullEndDate, setPullEndDate] = React.useState(today);
 	const [showForm, setShowForm] = React.useState(false);
@@ -331,7 +334,7 @@ export default function DevicesPage() {
 			{/* Main Content Grid: Table + Selected Device Control Panel */}
 			<div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
 				{/* Left 7 Cols: Devices Table */}
-				<div className="lg:col-span-7 border border-border bg-card flex flex-col">
+				<div className="lg:col-span-7 overflow-hidden rounded-[8px] border border-border bg-card flex flex-col [&>div]:rounded-none [&>div]:border-0">
 					<div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-4 py-3">
 						<div className="relative w-full sm:w-64">
 							<Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
@@ -430,7 +433,7 @@ export default function DevicesPage() {
 				</div>
 
 				{/* Right 5 Cols: Device Inspector & Command Console */}
-				<div className="lg:col-span-5 border border-border bg-card flex flex-col">
+				<div className="lg:col-span-5 rounded-[8px] border border-border bg-card flex flex-col">
 					{!selectedDevice ? (
 						<div className="flex flex-col items-center justify-center p-10 text-center h-full min-h-[360px]">
 							<Server className="h-8 w-8 text-muted-foreground/40 mb-3" />

@@ -36,7 +36,7 @@ const allGroups: NavigationGroup[] = [
 			{
 				icon: LayoutDashboard,
 				label: "Ringkasan",
-				href: "/",
+				href: "/dashboard",
 				roles: ["ADMIN", "HRD"],
 			},
 			{

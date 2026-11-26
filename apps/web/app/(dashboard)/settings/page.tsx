@@ -1,7 +1,7 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bell, Bot, Calendar, Loader2, Save } from "lucide-react";
+import { Bell, Bot, Building2, Calendar, Loader2, Save } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -22,6 +22,7 @@ const toSettingValues = (settings: Setting[] = []) =>
 	);
 
 const defaults = {
+	INSTITUTION_NAME: "Puskesmas & Layanan Kesehatan",
 	TELEGRAM_TOKEN: "",
 	TELEGRAM_CHAT_ID: "",
 	TELEGRAM_NOTIFY_ATTENDANCE: "true",
@@ -33,8 +34,8 @@ const defaults = {
 export default function SettingsPage() {
 	const queryClient = useQueryClient();
 	const [activeTab, setActiveTab] = React.useState<
-		"telegram" | "holiday" | "notify"
-	>("telegram");
+		"institution" | "telegram" | "holiday" | "notify"
+	>("institution");
 	const [changes, setChanges] = React.useState<Partial<typeof defaults>>({});
 
 	const { data: settings } = useQuery<Setting[]>({
@@ -87,12 +88,38 @@ export default function SettingsPage() {
 			{/* 2-Column Single-Route Layout */}
 			<div className="grid grid-cols-1 md:grid-cols-12 gap-6">
 				{/* Left Column: Category Tabs (4 cols) */}
-				<div className="md:col-span-4 border border-border bg-card p-2 space-y-1 h-fit">
+				<div className="md:col-span-4 rounded-[8px] border border-border bg-card p-2 space-y-1 h-fit">
+					<button
+						type="button"
+						onClick={() => setActiveTab("institution")}
+						className={cn(
+							"flex w-full items-center gap-2.5 rounded-[6px] px-3 py-2.5 text-xs font-semibold text-left transition-colors border",
+							activeTab === "institution"
+								? "border-primary bg-primary text-primary-foreground"
+								: "border-transparent text-foreground hover:bg-muted",
+						)}
+					>
+						<Building2 className="h-4 w-4 shrink-0" />
+						<div>
+							<p>Identitas Instansi</p>
+							<span
+								className={cn(
+									"text-[10px] font-mono",
+									activeTab === "institution"
+										? "text-primary-foreground/80"
+										: "text-muted-foreground",
+								)}
+							>
+								Nama faskes di portal &amp; login
+							</span>
+						</div>
+					</button>
+
 					<button
 						type="button"
 						onClick={() => setActiveTab("telegram")}
 						className={cn(
-							"flex w-full items-center gap-2.5 px-3 py-2.5 text-xs font-semibold text-left transition-colors border",
+							"flex w-full items-center gap-2.5 rounded-[6px] px-3 py-2.5 text-xs font-semibold text-left transition-colors border",
 							activeTab === "telegram"
 								? "border-primary bg-primary text-primary-foreground"
 								: "border-transparent text-foreground hover:bg-muted",
@@ -118,7 +145,7 @@ export default function SettingsPage() {
 						type="button"
 						onClick={() => setActiveTab("holiday")}
 						className={cn(
-							"flex w-full items-center gap-2.5 px-3 py-2.5 text-xs font-semibold text-left transition-colors border",
+							"flex w-full items-center gap-2.5 rounded-[6px] px-3 py-2.5 text-xs font-semibold text-left transition-colors border",
 							activeTab === "holiday"
 								? "border-primary bg-primary text-primary-foreground"
 								: "border-transparent text-foreground hover:bg-muted",
@@ -144,7 +171,7 @@ export default function SettingsPage() {
 						type="button"
 						onClick={() => setActiveTab("notify")}
 						className={cn(
-							"flex w-full items-center gap-2.5 px-3 py-2.5 text-xs font-semibold text-left transition-colors border",
+							"flex w-full items-center gap-2.5 rounded-[6px] px-3 py-2.5 text-xs font-semibold text-left transition-colors border",
 							activeTab === "notify"
 								? "border-primary bg-primary text-primary-foreground"
 								: "border-transparent text-foreground hover:bg-muted",
@@ -168,7 +195,45 @@ export default function SettingsPage() {
 				</div>
 
 				{/* Right Column: Panel Content (8 cols) */}
-				<div className="md:col-span-8 border border-border bg-card p-6">
+				<div className="md:col-span-8 rounded-[8px] border border-border bg-card p-6">
+					{activeTab === "institution" && (
+						<div className="space-y-5">
+							<div className="border-b border-border/60 pb-3">
+								<h3 className="text-sm font-bold text-foreground">
+									Identitas Instansi
+								</h3>
+								<p className="text-xs text-muted-foreground">
+									Nama instansi yang ditampilkan pada landing page publik,
+									portal cek mandiri pegawai, dan halaman login operator.
+								</p>
+							</div>
+
+							<div className="space-y-1.5">
+								<label
+									htmlFor="institution-name"
+									className="text-xs font-semibold uppercase tracking-wider text-muted-foreground font-mono"
+								>
+									Nama Instansi / Puskesmas
+								</label>
+								<Input
+									id="institution-name"
+									value={form.INSTITUTION_NAME}
+									onChange={(e) =>
+										setChanges({
+											...changes,
+											INSTITUTION_NAME: e.target.value,
+										})
+									}
+									placeholder="Contoh: UPTD Puskesmas Kecamatan Sukamaju"
+								/>
+								<p className="text-[11px] text-muted-foreground">
+									Perubahan langsung tampil di halaman utama dan layar masuk
+									setelah disimpan.
+								</p>
+							</div>
+						</div>
+					)}
+
 					{activeTab === "telegram" && (
 						<div className="space-y-5">
 							<div className="border-b border-border/60 pb-3">
@@ -289,7 +354,7 @@ export default function SettingsPage() {
 							</div>
 
 							<div className="space-y-3">
-								<label className="flex items-start gap-3 p-3 border border-border cursor-pointer hover:bg-muted/30">
+								<label className="flex items-start gap-3 rounded-[6px] p-3 border border-border cursor-pointer hover:bg-muted/30">
 									<input
 										type="checkbox"
 										checked={form.TELEGRAM_NOTIFY_ATTENDANCE === "true"}
@@ -301,7 +366,7 @@ export default function SettingsPage() {
 													: "false",
 											})
 										}
-										className="mt-0.5 h-4 w-4 cursor-pointer accent-emerald-600 rounded-none"
+										className="mt-0.5 h-4 w-4 cursor-pointer accent-primary rounded-[4px]"
 									/>
 									<div className="flex flex-col">
 										<span className="text-xs font-bold text-foreground">
@@ -314,7 +379,7 @@ export default function SettingsPage() {
 									</div>
 								</label>
 
-								<label className="flex items-start gap-3 p-3 border border-border cursor-pointer hover:bg-muted/30">
+								<label className="flex items-start gap-3 rounded-[6px] p-3 border border-border cursor-pointer hover:bg-muted/30">
 									<input
 										type="checkbox"
 										checked={form.TELEGRAM_NOTIFY_DEVICE_OFFLINE === "true"}
@@ -326,7 +391,7 @@ export default function SettingsPage() {
 													: "false",
 											})
 										}
-										className="mt-0.5 h-4 w-4 cursor-pointer accent-emerald-600 rounded-none"
+										className="mt-0.5 h-4 w-4 cursor-pointer accent-primary rounded-[4px]"
 									/>
 									<div className="flex flex-col">
 										<span className="text-xs font-bold text-foreground">

@@ -49,7 +49,7 @@ test("webhook signature signs timestamp plus body", () => {
 
 test("attendance worker persists then broadcasts a normalized event", async () => {
 	const calls: string[] = [];
-	const emitted: unknown[] = [];
+	const emitted: Array<{ event: string; data: unknown }> = [];
 	const result = await processAttendanceJob(
 		{
 			sn: "SN-1",
@@ -81,12 +81,19 @@ test("attendance worker persists then broadcasts a normalized event", async () =
 			notify: async () => {
 				calls.push("notify");
 			},
-			emit: (_event, data) => emitted.push(data),
+			emit: (event, data) => {
+				emitted.push({ event, data });
+			},
 		},
 	);
 	assert.deepEqual(calls, ["insert", "notify"]);
 	assert.equal(result.success, true);
-	assert.equal((emitted[0] as { employeeName: string }).employeeName, "Fikri");
+	const payload = emitted[0]?.data as
+		| { employeeName: string; employee: { name: string } }
+		| undefined;
+	assert.equal(emitted[0]?.event, "attendance:new");
+	assert.equal(payload?.employeeName, "Fikri");
+	assert.equal(payload?.employee.name, "Fikri");
 });
 
 test("attendance worker skips effects already persisted with a duplicate log", async () => {

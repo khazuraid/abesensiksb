@@ -1,0 +1,88 @@
+.adms-iso.iso[data-theme="light"] {
+	--anatomy-page: #f8fafc;
+	--anatomy-card: #ffffff;
+	--anatomy-text: #475569;
+	--anatomy-strong: #0f172a;
+	--anatomy-muted: #64748b;
+	--anatomy-paper: #ffffff;
+	--anatomy-face: #ffffff;
+	--anatomy-top: #ffffff;
+	--anatomy-shade-0: #d8e0ea;
+	--anatomy-shade-1: #e4eaf2;
+	--anatomy-shade-2: #eef2f7;
+	--anatomy-shade-3: #f6f8fb;
+	--anatomy-lit-top: #eff6ff;
+	--anatomy-lit-shade: #dbeafe;
+	--anatomy-hi: #0f172a;
+	--anatomy-mid: #64748b;
+	--anatomy-lo: #94a3b8;
+	--anatomy-faint: #cbd5e1;
+	--anatomy-lit: #1d4ed8;
+	--anatomy-halo: #64748b;
+	--anatomy-halo-opacity: 0.22;
+	--anatomy-dot: #1d4ed8;
+	--anatomy-red: #dc2626;
+	--anatomy-green: #16a34a;
+	--anatomy-blue: #1d4ed8;
+}
+
+.adms-cable-channel {
+	fill: none;
+	stroke: #cbd5e1;
+	stroke-width: 3.4px;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+}
+
+.adms-cable-core {
+	fill: none;
+	stroke: #94a3b8;
+	stroke-width: 1px;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+}
+
+.adms-pulse-beam {
+	fill: none;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+	pointer-events: none;
+}
+
+.adms-sensor-hit {
+	fill: transparent;
+	stroke: transparent;
+	cursor: pointer;
+	outline: none;
+}
+
+.adms-sensor-hit:hover,
+.adms-sensor-hit:focus-visible {
+	fill: rgba(29, 78, 216, 0.1);
+	stroke: #1d4ed8;
+	stroke-width: 1.2px;
+}
+
+.adms-toast {
+	transition:
+		transform 200ms cubic-bezier(0.23, 1, 0.32, 1),
+		opacity 180ms ease;
+	transform-origin: top right;
+}
+
+.adms-toast[data-open="false"] {
+	opacity: 0;
+	transform: translateY(-6px) scale(0.96);
+	pointer-events: none;
+}
+
+.adms-toast[data-open="true"] {
+	opacity: 1;
+	transform: translateY(0) scale(1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.adms-toast {
+		transition: none;
+	}
+}

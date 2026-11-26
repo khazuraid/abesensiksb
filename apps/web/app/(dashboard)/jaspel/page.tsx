@@ -228,12 +228,12 @@ export default function JaspelPage() {
 			/>
 
 			{/* Navigation Tabs */}
-			<div className="inline-flex border border-border bg-card p-1 gap-1">
+			<div className="inline-flex rounded-[8px] border border-border bg-card p-1 gap-1">
 				<button
 					type="button"
 					onClick={() => setActiveTab("variables")}
 					className={cn(
-						"flex items-center gap-2 px-4 py-2 text-xs font-semibold transition-colors border",
+						"flex items-center gap-2 rounded-[6px] px-4 py-2 text-xs font-semibold transition-colors border",
 						activeTab === "variables"
 							? "border-primary bg-primary text-primary-foreground"
 							: "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
@@ -246,7 +246,7 @@ export default function JaspelPage() {
 					type="button"
 					onClick={() => setActiveTab("simulation")}
 					className={cn(
-						"flex items-center gap-2 px-4 py-2 text-xs font-semibold transition-colors border",
+						"flex items-center gap-2 rounded-[6px] px-4 py-2 text-xs font-semibold transition-colors border",
 						activeTab === "simulation"
 							? "border-primary bg-primary text-primary-foreground"
 							: "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
@@ -259,7 +259,7 @@ export default function JaspelPage() {
 					type="button"
 					onClick={() => setActiveTab("history")}
 					className={cn(
-						"flex items-center gap-2 px-4 py-2 text-xs font-semibold transition-colors border",
+						"flex items-center gap-2 rounded-[6px] px-4 py-2 text-xs font-semibold transition-colors border",
 						activeTab === "history"
 							? "border-primary bg-primary text-primary-foreground"
 							: "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
@@ -272,7 +272,7 @@ export default function JaspelPage() {
 
 			{/* TAB 1: VARIABLES */}
 			{activeTab === "variables" && (
-				<div className="border border-border bg-card">
+				<div className="overflow-hidden rounded-[8px] border border-border bg-card [&>div]:rounded-none [&>div]:border-0">
 					<div className="p-4 border-b border-border bg-muted/30">
 						<h3 className="text-sm font-bold text-foreground">
 							Pengaturan Variabel Ketenagaan
@@ -523,7 +523,7 @@ export default function JaspelPage() {
 					</div>
 
 					{/* Distributions Table */}
-					<div className="border border-border bg-card">
+					<div className="overflow-hidden rounded-[8px] border border-border bg-card [&>div]:rounded-none [&>div]:border-0">
 						<Table>
 							<TableHeader>
 								<TableRow>
@@ -609,7 +609,7 @@ export default function JaspelPage() {
 
 			{/* TAB 3: HISTORY */}
 			{activeTab === "history" && (
-				<div className="border border-border bg-card">
+				<div className="overflow-hidden rounded-[8px] border border-border bg-card [&>div]:rounded-none [&>div]:border-0">
 					<Table>
 						<TableHeader>
 							<TableRow>

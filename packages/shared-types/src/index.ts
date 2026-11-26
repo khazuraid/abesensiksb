@@ -65,7 +65,7 @@ export const AttendanceLogSchema = z.object({
 	deviceId: z.number().nullable().optional(),
 	timestamp: z.date(),
 	type: z.enum(["IN", "OUT"]),
-	status: z.enum(["PRESENT", "LATE", "ABSENT"]),
+	status: z.enum(["PRESENT", "LATE", "ABSENT", "EARLY_OUT"]),
 	photoUrl: z.string().nullable().optional(),
 	verified: z.boolean().default(true),
 	createdAt: z.date(),

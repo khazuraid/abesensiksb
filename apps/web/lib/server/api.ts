@@ -184,3 +184,49 @@ export function dateValue(value: unknown, name: string) {
 		throw new ApiError(400, `${name} is invalid`);
 	return date;
 }
+
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+export function dateRangeBound(
+	value: string,
+	bound: "start" | "end",
+	name: string,
+) {
+	if (DATE_ONLY.test(value)) {
+		return dateValue(
+			bound === "start"
+				? `${value}T00:00:00.000+07:00`
+				: `${value}T23:59:59.999+07:00`,
+			name,
+		);
+	}
+	return dateValue(value, name);
+}
+
+function formatTzOffset(tz?: string | null) {
+	if (!tz) return "+07:00";
+	const trimmed = tz.trim();
+	if (/^[+-]\d{2}:\d{2}$/.test(trimmed)) return trimmed;
+	const hours = Number(trimmed);
+	if (!Number.isFinite(hours) || hours < -12 || hours > 14) return "+07:00";
+	const sign = hours >= 0 ? "+" : "-";
+	const abs = Math.abs(hours);
+	const hh = String(Math.floor(abs)).padStart(2, "0");
+	const mm = String(Math.round((abs - Math.floor(abs)) * 60)).padStart(2, "0");
+	return `${sign}${hh}:${mm}`;
+}
+
+export function parseDeviceTimestamp(
+	raw: string,
+	deviceTimezone?: string | null,
+) {
+	const trimmed = raw.trim();
+	if (!trimmed) return new Date(Number.NaN);
+	if (/(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(trimmed)) return new Date(trimmed);
+	const match = trimmed.match(
+		/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/,
+	);
+	if (match)
+		return new Date(`${match[1]}T${match[2]}${formatTzOffset(deviceTimezone)}`);
+	return new Date(trimmed);
+}

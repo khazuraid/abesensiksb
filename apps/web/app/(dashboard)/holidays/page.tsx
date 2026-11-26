@@ -144,7 +144,7 @@ export default function HolidaysPage() {
 			</div>
 
 			{/* Table Container */}
-			<div className="border border-border bg-card">
+			<div className="overflow-hidden rounded-[8px] border border-border bg-card [&>div]:rounded-none [&>div]:border-0">
 				<Table>
 					<TableHeader>
 						<TableRow>
@@ -204,13 +204,11 @@ export default function HolidaysPage() {
 					</TableBody>
 				</Table>
 
-				<div className="p-3 border-t border-border bg-card">
-					<PaginationControls
-						meta={meta}
-						onPageChange={setPage}
-						disabled={isLoading}
-					/>
-				</div>
+				<PaginationControls
+					meta={meta}
+					onPageChange={setPage}
+					disabled={isLoading}
+				/>
 			</div>
 
 			{/* Form Modal */}

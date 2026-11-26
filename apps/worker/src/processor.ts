@@ -117,10 +117,14 @@ export async function processAttendanceJob(
 	effects.push({
 		name: "socket",
 		run: async () =>
-			deps.emit("onNewLog", {
+			deps.emit("attendance:new", {
 				sn: job.sn,
 				...log,
 				employeeName: employee?.name || "Unknown",
+				employee: {
+					name: employee?.name || "Unknown",
+					employeeCode: employee?.employeeCode,
+				},
 			}),
 	});
 	await runSideEffects(

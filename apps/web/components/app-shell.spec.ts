@@ -3,8 +3,8 @@ import test from "node:test";
 import { fallbackRole, roleHome } from "./app-shell";
 
 test("roleHome keeps managers on the dashboard and users on profile", () => {
-	assert.equal(roleHome("ADMIN"), "/");
-	assert.equal(roleHome("HRD"), "/");
+	assert.equal(roleHome("ADMIN"), "/dashboard");
+	assert.equal(roleHome("HRD"), "/dashboard");
 	assert.equal(roleHome("USER"), "/profile");
 });
 

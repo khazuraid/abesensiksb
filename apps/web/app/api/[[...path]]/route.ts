@@ -15,6 +15,7 @@ import type { NextRequest } from "next/server";
 import { z } from "zod";
 import {
 	ApiError,
+	dateRangeBound,
 	dateValue,
 	handle,
 	parseWith,
@@ -36,6 +37,7 @@ import {
 	shifts,
 	users,
 } from "@/lib/server/container";
+import { selfCheckRateLimiter } from "@/lib/server/login-rate-limit";
 
 export const runtime = "nodejs";
 const admin = ["ADMIN"] as const;
@@ -68,6 +70,16 @@ const leaveSchema = z.object({
 	startDate: z.string().date(),
 	endDate: z.string().date(),
 	reason: z.string().max(2000).optional(),
+});
+const selfCheckVerifySchema = z.object({
+	employeeId: z.number().int().positive(),
+	employeeCode: z
+		.string()
+		.trim()
+		.min(1, "NIP atau kode pegawai wajib diisi")
+		.max(64),
+	month: z.number().int().min(1).max(12).optional(),
+	year: z.number().int().min(2000).max(2100).optional(),
 });
 const manualLogSchema = z.object({
 	employeeId: z.number().int().positive(),
@@ -131,9 +143,11 @@ const period = (request: NextRequest) => ({
 });
 const logFilter = (request: NextRequest) => {
 	const p = request.nextUrl.searchParams;
+	const fromRaw = p.get("from") || p.get("startDate");
+	const toRaw = p.get("to") || p.get("endDate");
 	return {
-		from: p.get("from") ? dateValue(p.get("from"), "from") : undefined,
-		to: p.get("to") ? dateValue(p.get("to"), "to") : undefined,
+		from: fromRaw ? dateRangeBound(fromRaw, "start", "from") : undefined,
+		to: toRaw ? dateRangeBound(toRaw, "end", "to") : undefined,
 		status: p.get("status") || undefined,
 		deviceId: p.get("deviceId") ? positiveInt(p.get("deviceId")) : undefined,
 		limit: p.get("limit") ? positiveInt(p.get("limit")) : undefined,
@@ -190,6 +204,16 @@ export async function GET(request: NextRequest) {
 		if (path[0] === "health-db") {
 			const result = await schema.db.execute("SELECT 1 as ok");
 			return { status: result.rows.length > 0 ? "ok" : "error" };
+		}
+		if (path[0] === "public") {
+			if (path[1] === "institution") {
+				return { name: await settings.getInstitutionName() };
+			}
+			if (path[1] === "self-check" && path[2] === "employees") {
+				const q = request.nextUrl.searchParams.get("q") ?? "";
+				return { data: await reports.searchPublicEmployees(q) };
+			}
+			throw new ApiError(404, "Route not found");
 		}
 		const user = await readValidSession(request);
 		if (managerOnlyResources.has(path[0] ?? ""))
@@ -301,8 +325,25 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
 	return handle(request, async ({ body }) => {
-		const path = segments(request),
-			user = await readValidSession(request);
+		const path = segments(request);
+		if (
+			path[0] === "public" &&
+			path[1] === "self-check" &&
+			path[2] === "verify"
+		) {
+			const ip =
+				request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+				request.headers.get("x-real-ip") ||
+				"unknown";
+			await selfCheckRateLimiter.check(ip);
+			const data = parseWith(selfCheckVerifySchema, body);
+			const institutionName = await settings.getInstitutionName();
+			return reports.verifyEmployeeSelfCheck({
+				...data,
+				institutionName,
+			});
+		}
+		const user = await readValidSession(request);
 		switch (path[0]) {
 			case "users":
 				requireRole(user, [...admin]);

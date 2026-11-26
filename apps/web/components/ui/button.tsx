@@ -4,7 +4,7 @@ import * as React from "react";
 import { cn } from "@/lib/utils";
 
 const buttonVariants = cva(
-	"inline-flex items-center justify-center gap-2 whitespace-nowrap text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary disabled:pointer-events-none disabled:opacity-50 select-none rounded-none shadow-none border",
+	"inline-flex items-center justify-center gap-2 whitespace-nowrap text-sm font-medium rounded-[6px] border select-none transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20 focus-visible:border-primary disabled:pointer-events-none disabled:opacity-50",
 	{
 		variants: {
 			variant: {
@@ -13,18 +13,18 @@ const buttonVariants = cva(
 				primary:
 					"bg-primary text-primary-foreground border-primary hover:bg-primary-hover active:bg-primary-hover",
 				secondary:
-					"bg-card text-foreground border-border hover:bg-muted active:bg-muted",
+					"bg-card text-foreground border-border-strong hover:bg-muted active:bg-muted",
 				outline:
-					"bg-transparent text-foreground border-border hover:bg-muted active:bg-muted",
+					"bg-card text-foreground border-border-strong hover:bg-muted active:bg-muted",
 				destructive:
-					"bg-destructive text-white border-destructive hover:bg-red-700 active:bg-red-800",
+					"bg-destructive text-white border-destructive hover:bg-red-800 active:bg-red-900",
 				ghost: "border-transparent hover:bg-muted text-foreground",
-				link: "border-transparent text-primary underline-offset-4 hover:underline p-0 h-auto",
+				link: "border-transparent text-primary underline-offset-4 hover:underline p-0 h-auto active:scale-100",
 			},
 			size: {
-				default: "h-9 px-4 py-2",
+				default: "h-9 px-3.5 py-2",
 				sm: "h-8 px-3 text-xs",
-				lg: "h-10 px-6 text-base",
+				lg: "h-10 px-5 text-sm",
 				icon: "h-9 w-9 p-0",
 			},
 		},

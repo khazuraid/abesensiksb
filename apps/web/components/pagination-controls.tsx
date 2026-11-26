@@ -26,7 +26,10 @@ export default function PaginationControls({
 			aria-label="Navigasi halaman"
 			className="flex flex-col gap-3 border-t border-border bg-card p-3 sm:flex-row sm:items-center sm:justify-between"
 		>
-			<p aria-live="polite" className="text-xs font-mono text-muted-foreground">
+			<p
+				aria-live="polite"
+				className="text-xs font-mono tabular-nums text-muted-foreground"
+			>
 				Halaman {meta.page} dari {meta.totalPages} · {meta.total} data total
 			</p>
 			<div className="flex flex-wrap items-center gap-1.5">
@@ -34,7 +37,7 @@ export default function PaginationControls({
 					type="button"
 					onClick={() => onPageChange(meta.page - 1)}
 					disabled={disabled || meta.page <= 1}
-					className="h-8 border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-40"
+					className="h-8 rounded-[6px] border border-border-strong bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20 focus-visible:border-primary disabled:cursor-not-allowed disabled:opacity-40"
 				>
 					Sebelumnya
 				</button>
@@ -46,10 +49,10 @@ export default function PaginationControls({
 						aria-label={`Halaman ${page}`}
 						onClick={() => onPageChange(page)}
 						disabled={disabled}
-						className={`h-8 min-w-[32px] px-2 text-xs font-mono font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-40 ${
+						className={`h-8 min-w-[32px] rounded-[6px] px-2 text-xs font-mono tabular-nums font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20 disabled:cursor-not-allowed disabled:opacity-40 ${
 							page === meta.page
-								? "border border-primary bg-primary text-primary-foreground font-bold"
-								: "border border-border bg-card text-foreground hover:bg-muted"
+								? "border border-primary bg-primary text-primary-foreground font-semibold"
+								: "border border-border-strong bg-card text-foreground hover:bg-muted"
 						}`}
 					>
 						{page}
@@ -59,7 +62,7 @@ export default function PaginationControls({
 					type="button"
 					onClick={() => onPageChange(meta.page + 1)}
 					disabled={disabled || meta.page >= meta.totalPages}
-					className="h-8 border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-40"
+					className="h-8 rounded-[6px] border border-border-strong bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20 focus-visible:border-primary disabled:cursor-not-allowed disabled:opacity-40"
 				>
 					Selanjutnya
 				</button>

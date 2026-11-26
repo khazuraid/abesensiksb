@@ -28,24 +28,24 @@ export function StatCard({
 	return (
 		<div
 			className={cn(
-				"relative rounded-none border border-border bg-card p-5 transition-colors hover:border-border-strong shadow-none",
+				"relative rounded-[8px] border border-border bg-card p-4 sm:p-5 transition-colors hover:border-border-strong",
 				className,
 			)}
 		>
 			<div className="flex items-center justify-between gap-2">
-				<span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground font-mono">
+				<span className="text-xs font-medium text-muted-foreground">
 					{title}
 				</span>
 				{icon && <div className="text-muted-foreground">{icon}</div>}
 			</div>
 
-			<div className="mt-3 flex items-baseline gap-2">
+			<div className="mt-2.5 flex items-baseline gap-2">
 				{typeof value === "number" ? (
-					<span className="text-2xl font-bold tracking-tight text-foreground font-mono tabular-nums">
+					<span className="text-2xl font-semibold tracking-tight text-foreground font-mono tabular-nums">
 						<NumberFlow value={value} />
 					</span>
 				) : (
-					<span className="text-2xl font-bold tracking-tight text-foreground font-mono tabular-nums">
+					<span className="text-2xl font-semibold tracking-tight text-foreground font-mono tabular-nums">
 						{value}
 					</span>
 				)}

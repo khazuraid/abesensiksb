@@ -121,9 +121,9 @@ export default function ProfilePage() {
 				{/* Left Column: Account Summary & Tab Navigation */}
 				<div className="md:col-span-4 space-y-4">
 					{/* Account ID Card */}
-					<div className="border border-border bg-card p-5 space-y-4">
+					<div className="rounded-[8px] border border-border bg-card p-5 space-y-4">
 						<div className="flex items-center gap-3">
-							<div className="flex h-12 w-12 items-center justify-center border border-border bg-muted/60 font-bold text-foreground">
+							<div className="flex h-12 w-12 items-center justify-center rounded-[8px] border border-border bg-muted/60 font-bold text-foreground">
 								<UserIcon className="h-6 w-6 text-primary" />
 							</div>
 							<div className="min-w-0 flex-1">
@@ -156,12 +156,12 @@ export default function ProfilePage() {
 					</div>
 
 					{/* Navigation Tabs */}
-					<div className="border border-border bg-card p-2 space-y-1">
+					<div className="rounded-[8px] border border-border bg-card p-2 space-y-1">
 						<button
 							type="button"
 							onClick={() => setTab("profile")}
 							className={cn(
-								"flex w-full items-center gap-2.5 px-3 py-2 text-xs font-semibold text-left transition-colors border",
+								"flex w-full items-center gap-2.5 rounded-[6px] px-3 py-2 text-xs font-semibold text-left transition-colors border",
 								tab === "profile"
 									? "border-primary bg-primary text-primary-foreground"
 									: "border-transparent text-foreground hover:bg-muted",
@@ -175,7 +175,7 @@ export default function ProfilePage() {
 							type="button"
 							onClick={() => setTab("password")}
 							className={cn(
-								"flex w-full items-center gap-2.5 px-3 py-2 text-xs font-semibold text-left transition-colors border",
+								"flex w-full items-center gap-2.5 rounded-[6px] px-3 py-2 text-xs font-semibold text-left transition-colors border",
 								tab === "password"
 									? "border-primary bg-primary text-primary-foreground"
 									: "border-transparent text-foreground hover:bg-muted",
@@ -188,7 +188,7 @@ export default function ProfilePage() {
 				</div>
 
 				{/* Right Column: Form Panels */}
-				<div className="md:col-span-8 border border-border bg-card p-6">
+				<div className="md:col-span-8 rounded-[8px] border border-border bg-card p-6">
 					{tab === "profile" && (
 						<div className="space-y-5">
 							<div className="border-b border-border/60 pb-3">

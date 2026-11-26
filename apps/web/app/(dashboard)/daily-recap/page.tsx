@@ -24,6 +24,10 @@ interface DayData {
 	date: string;
 	isWorkDay: boolean;
 	isHoliday: boolean;
+	shiftId?: number | null;
+	shiftName?: string | null;
+	shiftStart?: string | null;
+	shiftEnd?: string | null;
 	clockIn: string | null;
 	clockOut: string | null;
 	inLogId: number | null;
@@ -356,6 +360,12 @@ export default function DailyRecapPage() {
 							{emp.name} · {dateStr}
 						</p>
 						<div className="text-[11px] space-y-0.5 font-mono text-muted-foreground">
+							<p>
+								Shift:{" "}
+								{day.shiftName
+									? `${day.shiftName} (${day.shiftStart?.slice(0, 5) ?? "—"}–${day.shiftEnd?.slice(0, 5) ?? "—"})`
+									: "OFF / Tidak ada shift"}
+							</p>
 							<p>Masuk: {day.clockIn || "Tidak ada"}</p>
 							<p>Pulang: {day.clockOut || "Tidak ada"}</p>
 							{day.lateMinutes > 0 && (
@@ -371,7 +381,10 @@ export default function DailyRecapPage() {
 							<p>
 								Status:{" "}
 								<span
-									className={cn("px-1 py-0.2 rounded-none font-bold", badgeBg)}
+									className={cn(
+										"px-1.5 py-0.5 rounded-[4px] font-bold",
+										badgeBg,
+									)}
 								>
 									{day.isHoliday ? "LIBUR" : day.status}
 								</span>
@@ -468,7 +481,7 @@ export default function DailyRecapPage() {
 				</div>
 
 				{/* Level 2: Toolbar Filters */}
-				<div className="border border-border bg-card p-3.5 flex flex-wrap items-center justify-between gap-3">
+				<div className="rounded-[8px] border border-border bg-card p-3.5 flex flex-wrap items-center justify-between gap-3">
 					<div className="flex flex-wrap items-center gap-3">
 						<div className="flex items-center gap-2">
 							<label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground font-mono">
@@ -480,7 +493,7 @@ export default function DailyRecapPage() {
 									setMonth(Number(e.target.value));
 									setPage(1);
 								}}
-								className="h-8 border border-border bg-card px-2 text-xs font-mono text-foreground focus:border-primary focus:outline-none"
+								className="h-8 rounded-[6px] border border-border bg-card px-2 text-xs font-mono text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
 							>
 								{Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
 									<option key={m} value={m}>
@@ -502,7 +515,7 @@ export default function DailyRecapPage() {
 									setYear(Number(e.target.value));
 									setPage(1);
 								}}
-								className="h-8 border border-border bg-card px-2 text-xs font-mono text-foreground focus:border-primary focus:outline-none"
+								className="h-8 rounded-[6px] border border-border bg-card px-2 text-xs font-mono text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
 							>
 								{[year - 1, year, year + 1].map((y) => (
 									<option key={y} value={y}>

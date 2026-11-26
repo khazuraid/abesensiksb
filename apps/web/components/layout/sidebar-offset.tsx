@@ -18,7 +18,7 @@ export function SidebarOffset({
 	return (
 		<div
 			className={cn(
-				"flex min-h-dvh min-w-0 w-full flex-1 flex-col transition-all duration-200",
+				"flex min-h-dvh min-w-0 w-full flex-1 flex-col transition-[margin-left] duration-200 ease-[var(--ease-drawer)]",
 				isSidebarCollapsed ? "md:ml-16" : "md:ml-60",
 				className,
 			)}

@@ -17,6 +17,7 @@ import { useSocket } from "@/providers/socket-provider";
 
 const routeNames: Record<string, string> = {
 	"": "Ringkasan Eksekutif",
+	dashboard: "Ringkasan Eksekutif",
 	employees: "Data Pegawai",
 	logs: "Log Absensi Mesin",
 	devices: "Perangkat ADMS",
@@ -56,6 +57,14 @@ export function DesktopHeader() {
 
 	React.useEffect(() => {
 		if (!socket) return;
+		const formatWibTime = (value: string | Date) =>
+			new Date(value).toLocaleTimeString("id-ID", {
+				hour: "2-digit",
+				minute: "2-digit",
+				hour12: false,
+				timeZone: "Asia/Jakarta",
+			});
+
 		const onNewLog = (data: {
 			employee?: { name?: string };
 			timestamp: string | Date;
@@ -63,11 +72,8 @@ export function DesktopHeader() {
 			const item = {
 				id: crypto.randomUUID(),
 				title: `Absensi: ${data.employee?.name ?? "Pegawai"}`,
-				description: `Tercatat pukul ${new Date(data.timestamp).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" })}`,
-				time: new Date().toLocaleTimeString("id-ID", {
-					hour: "2-digit",
-					minute: "2-digit",
-				}),
+				description: `Tercatat pukul ${formatWibTime(data.timestamp)} WIB`,
+				time: formatWibTime(new Date()),
 			};
 			setNotifications((prev) => [item, ...prev.slice(0, 19)]);
 			toast.success(item.title, { description: item.description });
@@ -80,10 +86,7 @@ export function DesktopHeader() {
 					? "Perangkat Kembali Online"
 					: "Perangkat Terputus",
 				description: `Perangkat SN: ${data.deviceId}`,
-				time: new Date().toLocaleTimeString("id-ID", {
-					hour: "2-digit",
-					minute: "2-digit",
-				}),
+				time: formatWibTime(new Date()),
 			};
 			setNotifications((prev) => [item, ...prev.slice(0, 19)]);
 			if (data.isOnline) {
@@ -118,7 +121,7 @@ export function DesktopHeader() {
 				<button
 					type="button"
 					onClick={() => setMobileNavOpen(true)}
-					className="flex md:hidden p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground border border-border"
+					className="flex md:hidden rounded-[6px] p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground border border-border-strong transition-colors"
 					aria-label="Buka navigasi"
 				>
 					<Menu className="h-4 w-4" />
@@ -138,37 +141,38 @@ export function DesktopHeader() {
 			</div>
 
 			{/* Center / Right: Quick Search + Socket Status + Notifications + User */}
-			<div className="flex items-center gap-2.5 sm:gap-4">
+			<div className="flex items-center gap-2.5 sm:gap-3">
 				{/* Quick Search */}
 				<form onSubmit={handleSearch} className="relative hidden md:block">
-					<Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+					<Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
 					<input
 						type="search"
+						aria-label="Cari pegawai"
 						value={searchQuery}
 						onChange={(e) => setSearchQuery(e.target.value)}
 						placeholder="Cari pegawai... (Enter)"
-						className="h-8 w-48 lg:w-64 border border-border bg-background pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+						className="h-8 w-48 lg:w-64 rounded-[6px] border border-border-strong bg-background pl-8 pr-3 text-xs text-foreground placeholder:text-subtle-foreground transition-[border-color,box-shadow] duration-150 focus-visible:outline-none focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20"
 					/>
 				</form>
 
 				{/* Real-time Socket Status Pill */}
 				<div
 					className={cn(
-						"flex items-center gap-1.5 border px-2 py-1 text-[11px] font-mono font-semibold uppercase tracking-wider",
+						"flex items-center gap-1.5 rounded-[6px] border px-2 py-1 text-[11px] font-mono font-semibold uppercase tracking-wider",
 						isConnected
-							? "border-emerald-200 bg-emerald-50 text-emerald-700"
-							: "border-red-200 bg-red-50 text-red-700",
+							? "border-[#bbf7d0] bg-[#f0fdf4] text-[#15803d]"
+							: "border-[#fecaca] bg-[#fef2f2] text-[#b91c1c]",
 					)}
 					title={isConnected ? "Terhubung ke server ADMS" : "Koneksi terputus"}
 				>
 					<span
 						className={cn(
-							"h-1.5 w-1.5 status-pill-round",
-							isConnected ? "bg-emerald-600 animate-pulse" : "bg-red-600",
+							"h-1.5 w-1.5 rounded-full",
+							isConnected ? "bg-[#16a34a] animate-pulse" : "bg-[#dc2626]",
 						)}
 					/>
 					<span className="hidden sm:inline">
-						{isConnected ? "LIVE" : "DISCONNECT"}
+						{isConnected ? "LIVE" : "TERPUTUS"}
 					</span>
 				</div>
 
@@ -177,12 +181,12 @@ export function DesktopHeader() {
 					<DropdownMenuTrigger asChild>
 						<button
 							type="button"
-							className="relative p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground border border-border transition-colors"
+							className="relative rounded-[6px] p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground border border-border-strong transition-colors"
 							aria-label="Notifikasi"
 						>
 							<Bell className="h-4 w-4" />
 							{notifications.length > 0 && (
-								<span className="absolute -top-1 -right-1 flex h-4 w-4 items-center justify-center bg-primary text-primary-foreground text-[10px] font-bold font-mono">
+								<span className="absolute -top-1.5 -right-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-primary px-1 text-primary-foreground text-[10px] font-bold font-mono tabular-nums">
 									{notifications.length}
 								</span>
 							)}
@@ -235,9 +239,9 @@ export function DesktopHeader() {
 				{/* User Profile */}
 				<Link
 					href="/profile"
-					className="flex items-center gap-2 border border-border px-2.5 py-1 hover:bg-muted transition-colors"
+					className="flex items-center gap-2 rounded-[6px] border border-border-strong px-2.5 py-1 hover:bg-muted transition-colors"
 				>
-					<div className="flex h-6 w-6 items-center justify-center bg-muted text-muted-foreground text-xs font-semibold">
+					<div className="flex h-6 w-6 items-center justify-center rounded-[4px] bg-muted text-muted-foreground text-xs font-semibold">
 						<User className="h-3.5 w-3.5" />
 					</div>
 					<div className="hidden sm:flex flex-col text-left">

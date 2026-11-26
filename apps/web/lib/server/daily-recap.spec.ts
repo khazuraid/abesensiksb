@@ -88,3 +88,16 @@ test("alokasi sisa pembulatan Jaspel (Largest Remainder) hanya diberikan ke pega
 	assert.match(services, /filter\(\(r\) => r\.jumlahTotalPoin > 0\)/);
 	assert.match(services, /eligible\[i\]!\.row\.finalAmount \+= 1/);
 });
+
+test("perubahan shift pegawai dan rentang shift tersinkron penuh dengan rekap harian (WIB)", () => {
+	assert.match(services, /private async replaceShiftAssignments\(/);
+	assert.match(
+		services,
+		/if \(data\.shiftIds !== undefined\) \{\s*await this\.replaceShiftAssignments\(tx, \[id\], data\.shiftIds\);/,
+	);
+	assert.match(services, /startDate: shift\?\.effectiveFrom \?\? "1970-01-01"/);
+	assert.match(services, /startDate: result\.effectiveFrom \?\? "1970-01-01"/);
+	assert.match(services, /T00:00:00\+07:00/);
+	assert.match(services, /const weekday = weekdayFromDateStr\(dateStr\)/);
+	assert.match(services, /shiftName: shift\?\.name \?\? null/);
+});

@@ -134,7 +134,7 @@ export default function UsersPage() {
 			</div>
 
 			{/* Table Container */}
-			<div className="border border-border bg-card">
+			<div className="overflow-hidden rounded-[8px] border border-border bg-card [&>div]:rounded-none [&>div]:border-0">
 				<div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 border-b border-border bg-muted/30 p-3.5">
 					<div className="relative w-full sm:w-64">
 						<Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
@@ -202,8 +202,9 @@ export default function UsersPage() {
 											{roleLabel[u.role] || u.role}
 										</Badge>
 									</TableCell>
-									<TableCell className="font-mono text-xs text-muted-foreground">
+									<TableCell className="font-mono text-xs tabular-nums text-muted-foreground">
 										{new Date(u.createdAt).toLocaleDateString("id-ID", {
+											timeZone: "Asia/Jakarta",
 											day: "2-digit",
 											month: "short",
 											year: "numeric",
@@ -227,13 +228,11 @@ export default function UsersPage() {
 					</TableBody>
 				</Table>
 
-				<div className="p-3 border-t border-border bg-card">
-					<PaginationControls
-						meta={meta}
-						onPageChange={setPage}
-						disabled={isLoading}
-					/>
-				</div>
+				<PaginationControls
+					meta={meta}
+					onPageChange={setPage}
+					disabled={isLoading}
+				/>
 			</div>
 
 			{/* Create User Modal (Data Dasar Pattern) */}
@@ -305,7 +304,7 @@ export default function UsersPage() {
 								onChange={(e) =>
 									setForm({ ...form, role: e.target.value as typeof form.role })
 								}
-								className="flex h-9 w-full border border-border bg-card px-3 text-xs text-foreground focus:border-primary focus:outline-none"
+								className="flex h-9 w-full rounded-[6px] border border-border bg-card px-3 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
 							>
 								<option value="ADMIN">Administrator (Akses Penuh)</option>
 								<option value="HRD">HRD (Presensi & Laporan)</option>

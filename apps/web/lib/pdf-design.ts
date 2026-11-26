@@ -1,16 +1,16 @@
 // Shared PDF design helpers for jsPDF exports.
-// Colors match the web UI palette.
+// Colors match apps/web/DESIGN.md (Clinical-Swiss: Cool Slate + Precision Cobalt Blue).
 export const PDF_COLORS = {
-	primary: [0, 100, 124] as const,
-	primaryDark: [0, 78, 97] as const,
-	dark: [17, 28, 45] as const,
-	gray: [110, 121, 126] as const,
-	lightBg: [240, 243, 255] as const,
-	green: [0, 108, 73] as const,
-	amber: [137, 78, 0] as const,
-	red: [186, 26, 26] as const,
+	primary: [29, 78, 216] as const,
+	primaryDark: [30, 64, 175] as const,
+	dark: [15, 23, 42] as const,
+	gray: [71, 85, 105] as const,
+	lightBg: [248, 250, 252] as const,
+	green: [21, 128, 61] as const,
+	amber: [180, 83, 9] as const,
+	red: [185, 28, 28] as const,
 	white: [255, 255, 255] as const,
-	border: [210, 218, 222] as const,
+	border: [226, 232, 240] as const,
 };
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any

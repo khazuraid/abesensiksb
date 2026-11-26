@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { NextRequest } from "next/server";
-import { ApiError, handle, requireRole } from "./api";
+import {
+	ApiError,
+	dateRangeBound,
+	handle,
+	parseDeviceTimestamp,
+	requireRole,
+} from "./api";
 
 const request = (method = "GET", body?: unknown) =>
 	new NextRequest("http://localhost/api/test", {
@@ -108,4 +114,35 @@ test("handle rejects oversized request bodies", async () => {
 	});
 	const response = await handle(oversized, async () => ({ ok: true }));
 	assert.equal(response.status, 413);
+});
+
+test("dateRangeBound expands YYYY-MM-DD to WIB day bounds", () => {
+	assert.equal(
+		dateRangeBound("2026-11-26", "start", "from").toISOString(),
+		"2026-11-25T17:00:00.000Z",
+	);
+	assert.equal(
+		dateRangeBound("2026-11-26", "end", "to").toISOString(),
+		"2026-11-26T16:59:59.999Z",
+	);
+	assert.equal(
+		dateRangeBound("2026-11-26T08:00:00.000Z", "start", "from").toISOString(),
+		"2026-11-26T08:00:00.000Z",
+	);
+});
+
+test("parseDeviceTimestamp applies device timezone to wall-clock ADMS timestamps", () => {
+	assert.equal(
+		parseDeviceTimestamp("2026-11-26 07:35:00", "7").toISOString(),
+		"2026-11-26T00:35:00.000Z",
+	);
+	assert.equal(
+		parseDeviceTimestamp("2026-11-26 07:35:00", "8").toISOString(),
+		"2026-11-25T23:35:00.000Z",
+	);
+	assert.equal(
+		parseDeviceTimestamp("2026-11-26T07:35:00.000Z", "7").toISOString(),
+		"2026-11-26T07:35:00.000Z",
+	);
+	assert.equal(Number.isNaN(parseDeviceTimestamp("", "7").getTime()), true);
 });

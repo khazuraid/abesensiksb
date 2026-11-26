@@ -60,7 +60,7 @@ function DetailBlock({ details }: { details: unknown }) {
 					<p className="mb-1 text-[10px] font-mono font-bold uppercase tracking-wider text-muted-foreground">
 						Sebelum
 					</p>
-					<pre className="whitespace-pre-wrap break-words border border-border bg-muted/40 p-2.5 text-[11px] font-mono leading-relaxed">
+					<pre className="whitespace-pre-wrap break-words rounded-[6px] border border-border bg-muted/40 p-2.5 text-[11px] font-mono leading-relaxed">
 						{JSON.stringify(oldData ?? null, null, 2)}
 					</pre>
 				</div>
@@ -68,7 +68,7 @@ function DetailBlock({ details }: { details: unknown }) {
 					<p className="mb-1 text-[10px] font-mono font-bold uppercase tracking-wider text-primary">
 						Sesudah
 					</p>
-					<pre className="whitespace-pre-wrap break-words border border-border bg-primary-subtle/50 p-2.5 text-[11px] font-mono leading-relaxed text-foreground">
+					<pre className="whitespace-pre-wrap break-words rounded-[6px] border border-border bg-primary-subtle/50 p-2.5 text-[11px] font-mono leading-relaxed text-foreground">
 						{JSON.stringify(newData ?? null, null, 2)}
 					</pre>
 				</div>
@@ -120,7 +120,7 @@ export default function AuditLogsPage() {
 			/>
 
 			{/* Level 2: Filters Toolbar */}
-			<div className="border border-border bg-card p-3.5 flex flex-wrap items-center justify-between gap-3">
+			<div className="rounded-[8px] border border-border bg-card p-3.5 flex flex-wrap items-center justify-between gap-3">
 				<div className="relative w-full sm:w-72">
 					<Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
 					<Input
@@ -133,13 +133,13 @@ export default function AuditLogsPage() {
 						className="pl-8 text-xs h-8"
 					/>
 				</div>
-				<span className="text-xs font-mono text-muted-foreground">
+				<span className="text-xs font-mono tabular-nums text-muted-foreground">
 					{meta?.total ?? logs.length} Catatan Aktivitas
 				</span>
 			</div>
 
 			{/* Table Container */}
-			<div className="border border-border bg-card">
+			<div className="overflow-hidden rounded-[8px] border border-border bg-card [&>div]:rounded-none [&>div]:border-0">
 				<Table>
 					<TableHeader>
 						<TableRow>
@@ -185,8 +185,9 @@ export default function AuditLogsPage() {
 						) : (
 							logs.map((row) => (
 								<TableRow key={row.id} className="align-top hover:bg-muted/30">
-									<TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap">
+									<TableCell className="font-mono text-xs tabular-nums text-muted-foreground whitespace-nowrap">
 										{new Date(row.createdAt).toLocaleString("id-ID", {
+											timeZone: "Asia/Jakarta",
 											day: "2-digit",
 											month: "short",
 											year: "numeric",
@@ -234,13 +235,11 @@ export default function AuditLogsPage() {
 					</TableBody>
 				</Table>
 
-				<div className="p-3 border-t border-border bg-card">
-					<PaginationControls
-						meta={meta}
-						onPageChange={setPage}
-						disabled={isLoading}
-					/>
-				</div>
+				<PaginationControls
+					meta={meta}
+					onPageChange={setPage}
+					disabled={isLoading}
+				/>
 			</div>
 		</div>
 	);

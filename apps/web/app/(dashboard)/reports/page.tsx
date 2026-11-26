@@ -286,7 +286,7 @@ export default function ReportsPage() {
 			</div>
 
 			{/* Level 2: Filters Toolbar */}
-			<div className="border border-border bg-card p-3.5 flex flex-wrap items-center justify-between gap-3">
+			<div className="rounded-[8px] border border-border bg-card p-3.5 flex flex-wrap items-center justify-between gap-3">
 				<div className="flex flex-wrap items-center gap-3">
 					<div className="flex items-center gap-2">
 						<label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground font-mono">
@@ -298,7 +298,7 @@ export default function ReportsPage() {
 								setMonth(Number(e.target.value));
 								setPage(1);
 							}}
-							className="h-8 border border-border bg-card px-2 text-xs font-mono text-foreground focus:border-primary focus:outline-none"
+							className="h-8 rounded-[6px] border border-border bg-card px-2 text-xs font-mono text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
 						>
 							{Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
 								<option key={m} value={m}>
@@ -320,7 +320,7 @@ export default function ReportsPage() {
 								setYear(Number(e.target.value));
 								setPage(1);
 							}}
-							className="h-8 border border-border bg-card px-2 text-xs font-mono text-foreground focus:border-primary focus:outline-none"
+							className="h-8 rounded-[6px] border border-border bg-card px-2 text-xs font-mono text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
 						>
 							{[year - 1, year, year + 1].map((y) => (
 								<option key={y} value={y}>
@@ -346,7 +346,7 @@ export default function ReportsPage() {
 			</div>
 
 			{/* Main Summary Table */}
-			<div className="border border-border bg-card">
+			<div className="overflow-hidden rounded-[8px] border border-border bg-card [&>div]:rounded-none [&>div]:border-0">
 				<Table>
 					<TableHeader>
 						<TableRow>
@@ -449,7 +449,7 @@ export default function ReportsPage() {
 					) : selectedEmployeeDetail ? (
 						<div className="space-y-4">
 							{/* Mini KPI */}
-							<div className="grid grid-cols-2 sm:grid-cols-4 gap-3 border border-border p-3 bg-muted/20">
+							<div className="grid grid-cols-2 sm:grid-cols-4 gap-3 rounded-[8px] border border-border p-3 bg-muted/20">
 								<div>
 									<span className="text-[10px] uppercase font-mono text-muted-foreground">
 										Total Keterlambatan
@@ -485,7 +485,7 @@ export default function ReportsPage() {
 							</div>
 
 							{/* Tabel Harian Individu */}
-							<div className="border border-border max-h-[50vh] overflow-y-auto">
+							<div className="overflow-hidden rounded-[8px] border border-border max-h-[50vh] overflow-y-auto [&>div]:rounded-none [&>div]:border-0">
 								<Table>
 									<TableHeader className="sticky top-0 bg-muted z-10">
 										<TableRow>

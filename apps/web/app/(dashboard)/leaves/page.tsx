@@ -179,7 +179,7 @@ export default function LeavesPage() {
 			</div>
 
 			{/* Table Container */}
-			<div className="border border-border bg-card">
+			<div className="overflow-hidden rounded-[8px] border border-border bg-card [&>div]:rounded-none [&>div]:border-0">
 				<Table>
 					<TableHeader>
 						<TableRow>
@@ -293,13 +293,11 @@ export default function LeavesPage() {
 					</TableBody>
 				</Table>
 
-				<div className="p-3 border-t border-border bg-card">
-					<PaginationControls
-						meta={meta}
-						onPageChange={setPage}
-						disabled={isLoading}
-					/>
-				</div>
+				<PaginationControls
+					meta={meta}
+					onPageChange={setPage}
+					disabled={isLoading}
+				/>
 			</div>
 
 			{/* Form Modal (Data Dasar Pattern) */}
@@ -346,7 +344,7 @@ export default function LeavesPage() {
 								onChange={(e) =>
 									setForm({ ...form, employeeId: e.target.value })
 								}
-								className="flex h-9 w-full border border-border bg-card px-3 text-xs text-foreground focus:border-primary focus:outline-none"
+								className="flex h-9 w-full rounded-[6px] border border-border bg-card px-3 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
 							>
 								<option value="">Pilih pegawai...</option>
 								{employees.map((emp) => (
@@ -364,7 +362,7 @@ export default function LeavesPage() {
 							<select
 								value={form.type}
 								onChange={(e) => setForm({ ...form, type: e.target.value })}
-								className="flex h-9 w-full border border-border bg-card px-3 text-xs text-foreground focus:border-primary focus:outline-none"
+								className="flex h-9 w-full rounded-[6px] border border-border bg-card px-3 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
 							>
 								{Object.entries(typeLabels).map(([key, label]) => (
 									<option key={key} value={key}>

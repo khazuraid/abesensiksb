@@ -262,7 +262,7 @@ function ShiftFormModal({
 									type="button"
 									onClick={() => toggleDay(index)}
 									className={cn(
-										"h-9 px-4 text-xs font-mono font-bold border transition-colors",
+										"h-9 px-4 text-xs font-mono font-bold border rounded-[6px] transition-colors",
 										isSelected
 											? "border-primary bg-primary text-primary-foreground"
 											: "border-border bg-card text-muted-foreground hover:bg-muted",
@@ -273,6 +273,16 @@ function ShiftFormModal({
 							);
 						})}
 					</div>
+					<p className="text-xs text-muted-foreground pt-1">
+						Sinkron otomatis ke Rekap Harian: hari tidak dipilih menjadi{" "}
+						<span className="font-mono font-semibold">OFF</span>, keterlambatan
+						dihitung lewat{" "}
+						<span className="font-mono">Jam Masuk + Toleransi</span>, pulang
+						cepat lewat{" "}
+						<span className="font-mono">Jam Pulang − Toleransi</span>, dan
+						rentang tanggal berlaku langsung memperbarui penugasan shift
+						pegawai.
+					</p>
 				</div>
 			</div>
 		</Modal>
@@ -295,10 +305,19 @@ export default function ShiftsPage() {
 
 	const shifts = response?.data || [];
 
+	const invalidateShiftDependents = () => {
+		queryClient.invalidateQueries({ queryKey: ["shifts"] });
+		queryClient.invalidateQueries({ queryKey: ["employees"] });
+		queryClient.invalidateQueries({ queryKey: ["daily-recap"] });
+		queryClient.invalidateQueries({ queryKey: ["daily-recap-detail"] });
+		queryClient.invalidateQueries({ queryKey: ["reports"] });
+		queryClient.invalidateQueries({ queryKey: ["jaspel"] });
+	};
+
 	const createMutation = useMutation({
 		mutationFn: (data: CreateShift) => api.post("/shifts", data),
 		onSuccess: () => {
-			queryClient.invalidateQueries({ queryKey: ["shifts"] });
+			invalidateShiftDependents();
 			setIsModalOpen(false);
 			toast.success("Shift berhasil ditambahkan");
 		},
@@ -311,10 +330,10 @@ export default function ShiftsPage() {
 		mutationFn: ({ id, data }: { id: number; data: UpdateShift }) =>
 			api.put(`/shifts/${id}`, data),
 		onSuccess: () => {
-			queryClient.invalidateQueries({ queryKey: ["shifts"] });
+			invalidateShiftDependents();
 			setIsModalOpen(false);
 			setSelectedShift(null);
-			toast.success("Shift berhasil diperbarui");
+			toast.success("Shift berhasil diperbarui dan disinkronkan ke rekap");
 		},
 		onError: (err: any) => {
 			toast.error(err.response?.data?.message || "Gagal memperbarui shift");
@@ -324,7 +343,7 @@ export default function ShiftsPage() {
 	const deleteMutation = useMutation({
 		mutationFn: (id: number) => api.delete(`/shifts/${id}`),
 		onSuccess: () => {
-			queryClient.invalidateQueries({ queryKey: ["shifts"] });
+			invalidateShiftDependents();
 			toast.success("Shift berhasil dihapus");
 		},
 		onError: (err: any) => {
@@ -379,7 +398,7 @@ export default function ShiftsPage() {
 			</div>
 
 			{/* Table Container */}
-			<div className="border border-border bg-card">
+			<div className="overflow-hidden rounded-[8px] border border-border bg-card [&>div]:rounded-none [&>div]:border-0">
 				<Table>
 					<TableHeader>
 						<TableRow>
@@ -488,13 +507,11 @@ export default function ShiftsPage() {
 					</TableBody>
 				</Table>
 
-				<div className="p-3 border-t border-border bg-card">
-					<PaginationControls
-						meta={response?.meta}
-						onPageChange={setPage}
-						disabled={isLoading}
-					/>
-				</div>
+				<PaginationControls
+					meta={response?.meta}
+					onPageChange={setPage}
+					disabled={isLoading}
+				/>
 			</div>
 
 			{/* Shift Form Modal */}

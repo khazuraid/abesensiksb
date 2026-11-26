@@ -90,17 +90,17 @@ export function Sidebar() {
 			<aside
 				id="primary-navigation"
 				className={cn(
-					"fixed inset-y-0 left-0 z-50 flex flex-col border-r border-border bg-card transition-all duration-200 select-none",
+					"fixed inset-y-0 left-0 z-50 flex flex-col border-r border-border bg-card transition-[width,transform] duration-200 ease-[var(--ease-drawer)] select-none",
 					isSidebarCollapsed ? "md:w-16" : "md:w-60",
 					isMobileNavOpen
-						? "w-[min(85vw,300px)] translate-x-0"
+						? "w-[min(85vw,300px)] translate-x-0 shadow-[var(--shadow-overlay)] md:shadow-none"
 						: "-translate-x-full md:translate-x-0",
 				)}
 			>
 				{/* Header */}
 				<div className="flex h-14 items-center justify-between border-b border-border px-3.5">
 					<div className="flex items-center gap-2.5 overflow-hidden">
-						<div className="flex h-8 w-8 shrink-0 items-center justify-center border border-primary/30 bg-primary-subtle text-primary font-bold text-sm">
+						<div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] border border-primary bg-primary text-primary-foreground font-bold text-sm">
 							A
 						</div>
 						{!isSidebarCollapsed && (
@@ -119,7 +119,8 @@ export function Sidebar() {
 					<button
 						type="button"
 						onClick={toggleSidebar}
-						className="hidden md:flex p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground border border-transparent hover:border-border transition-colors"
+						aria-label={isSidebarCollapsed ? "Perluas menu" : "Ciutkan menu"}
+						className="hidden md:flex rounded-[6px] p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground border border-transparent hover:border-border transition-colors"
 						title={isSidebarCollapsed ? "Perluas menu" : "Ciutkan menu"}
 					>
 						{isSidebarCollapsed ? (
@@ -133,7 +134,7 @@ export function Sidebar() {
 					<button
 						type="button"
 						onClick={() => setMobileNavOpen(false)}
-						className="flex md:hidden p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground border border-transparent"
+						className="flex md:hidden rounded-[6px] p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground border border-transparent"
 						aria-label="Tutup"
 					>
 						<X className="h-4 w-4" />
@@ -156,8 +157,8 @@ export function Sidebar() {
 								{group.items.map((item) => {
 									const Icon = item.icon;
 									const isActive =
-										item.href === "/"
-											? pathname === "/"
+										item.href === "/dashboard"
+											? pathname === "/dashboard"
 											: pathname.startsWith(item.href);
 
 									const linkElement = (
@@ -165,11 +166,12 @@ export function Sidebar() {
 											key={item.href}
 											href={item.href}
 											onClick={() => setMobileNavOpen(false)}
+											aria-current={isActive ? "page" : undefined}
 											className={cn(
-												"flex items-center gap-2.5 px-2.5 py-2 text-xs font-medium transition-colors border",
+												"flex items-center gap-2.5 rounded-[6px] px-2.5 py-2 text-xs font-medium transition-colors border",
 												isActive
-													? "bg-primary text-primary-foreground border-primary font-semibold"
-													: "text-foreground border-transparent hover:bg-muted/80 hover:text-foreground hover:border-border/60",
+													? "bg-primary-subtle text-primary border-primary/20 font-semibold"
+													: "text-foreground border-transparent hover:bg-muted/80 hover:text-foreground",
 												isSidebarCollapsed && "justify-center px-0 py-2.5",
 											)}
 										>
@@ -202,7 +204,7 @@ export function Sidebar() {
 				<div className="border-t border-border p-2 space-y-1">
 					{!isSidebarCollapsed && userName && (
 						<div className="flex items-center gap-2 px-2.5 py-2">
-							<div className="flex h-7 w-7 shrink-0 items-center justify-center border border-border bg-muted text-muted-foreground text-xs font-semibold">
+							<div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] border border-border bg-muted text-muted-foreground text-xs font-semibold">
 								<User className="h-3.5 w-3.5" />
 							</div>
 							<div className="flex flex-col truncate">
@@ -220,7 +222,7 @@ export function Sidebar() {
 						type="button"
 						onClick={handleLogout}
 						className={cn(
-							"flex w-full items-center gap-2.5 px-2.5 py-2 text-xs font-medium text-destructive transition-colors border border-transparent hover:bg-red-50 hover:border-red-200",
+							"flex w-full items-center gap-2.5 rounded-[6px] px-2.5 py-2 text-xs font-medium text-destructive transition-colors border border-transparent hover:bg-[#fef2f2] hover:border-[#fecaca]",
 							isSidebarCollapsed && "justify-center px-0 py-2.5",
 						)}
 					>

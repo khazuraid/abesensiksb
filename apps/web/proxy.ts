@@ -21,13 +21,17 @@ export function middleware(request: NextRequest) {
 		NextResponse.next({ request: { headers: requestHeaders } });
 
 	if (pathname === "/login") {
-		if (token) return NextResponse.redirect(new URL("/", request.url));
+		if (token) return NextResponse.redirect(new URL("/dashboard", request.url));
 		return next();
 	}
 	if (
+		pathname === "/" ||
+		pathname.startsWith("/api/public/") ||
 		pathname === "/api/health-db" ||
 		pathname === "/api/auth" ||
-		pathname === "/api/auth/login"
+		pathname === "/api/auth/login" ||
+		(process.env.NODE_ENV !== "production" &&
+			(pathname === "/prototype" || pathname.startsWith("/prototype/")))
 	)
 		return next();
 

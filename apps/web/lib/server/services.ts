@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import * as schema from "@adms/database";
 import type {
 	CreateDevice,
@@ -29,14 +29,18 @@ import {
 	type SQL,
 	sql,
 } from "drizzle-orm";
-import { Workbook } from "exceljs";
-import { ApiError, type SessionUser } from "./api";
+import ExcelJS from "exceljs";
+
+const { Workbook } = ExcelJS;
+
+import { ApiError, parseDeviceTimestamp, type SessionUser } from "./api";
 import { createToken } from "./auth";
 import {
 	createPageMeta,
 	normalizePageParams,
 	type PageParams,
 } from "./pagination";
+import { assertValidShiftAssignmentRange } from "./shift-assignment";
 
 type Db = typeof schema.db;
 type DbExecutor = Pick<Db, "execute" | "select">;
@@ -314,28 +318,79 @@ export class EmployeesService {
 		if (!result) throw new ApiError(404, `Employee with ID ${id} not found`);
 		return (await this.withShiftAssignments([result]))[0];
 	}
+	private async replaceShiftAssignments(
+		tx: Pick<Db, "delete" | "insert" | "select">,
+		employeeIds: number[],
+		shiftIds: number[],
+	) {
+		if (!employeeIds.length) return;
+		await tx
+			.delete(schema.employeeShiftAssignments)
+			.where(inArray(schema.employeeShiftAssignments.employeeId, employeeIds));
+		if (!shiftIds.length) return;
+		const shiftsData = await tx
+			.select()
+			.from(schema.shifts)
+			.where(inArray(schema.shifts.id, shiftIds));
+		const assignmentGroupId = randomUUID();
+		await tx.insert(schema.employeeShiftAssignments).values(
+			employeeIds.flatMap((employeeId) =>
+				shiftIds.map((shiftId) => {
+					const shift = shiftsData.find((s) => s.id === shiftId);
+					return {
+						employeeId,
+						shiftId,
+						assignmentGroupId,
+						startDate: shift?.effectiveFrom ?? "1970-01-01",
+						endDate: shift?.effectiveTo ?? null,
+					};
+				}),
+			),
+		);
+	}
 	async create(data: CreateEmployee) {
 		await this.validateShiftIds(data.shiftIds);
-		const [result] = await this.db
-			.insert(schema.employees)
-			.values(data)
-			.returning();
-		return result;
+		return this.db.transaction(async (tx) => {
+			const [result] = await tx
+				.insert(schema.employees)
+				.values(data)
+				.returning();
+			if (result && data.shiftIds?.length) {
+				await this.replaceShiftAssignments(tx, [result.id], data.shiftIds);
+			}
+			return result;
+		});
 	}
 	async bulkCreate(data: CreateEmployee[]) {
 		if (!data.length) return [];
 		await this.validateShiftIds(data.flatMap((employee) => employee.shiftIds));
-		return this.db.insert(schema.employees).values(data).returning();
+		return this.db.transaction(async (tx) => {
+			const inserted = await tx
+				.insert(schema.employees)
+				.values(data)
+				.returning();
+			for (const emp of inserted) {
+				if (emp.shiftIds?.length) {
+					await this.replaceShiftAssignments(tx, [emp.id], emp.shiftIds);
+				}
+			}
+			return inserted;
+		});
 	}
 	async update(id: number, data: UpdateEmployee) {
 		if (data.shiftIds) await this.validateShiftIds(data.shiftIds);
-		const [result] = await this.db
-			.update(schema.employees)
-			.set({ ...data, updatedAt: new Date() })
-			.where(eq(schema.employees.id, id))
-			.returning();
-		if (!result) throw new ApiError(404, `Employee with ID ${id} not found`);
-		return result;
+		return this.db.transaction(async (tx) => {
+			const [result] = await tx
+				.update(schema.employees)
+				.set({ ...data, updatedAt: new Date() })
+				.where(eq(schema.employees.id, id))
+				.returning();
+			if (!result) throw new ApiError(404, `Employee with ID ${id} not found`);
+			if (data.shiftIds !== undefined) {
+				await this.replaceShiftAssignments(tx, [id], data.shiftIds);
+			}
+			return result;
+		});
 	}
 	async remove(id: number) {
 		const [result] = await this.db
@@ -362,27 +417,8 @@ export class EmployeesService {
 			.where(inArray(schema.employees.id, resolvedIds));
 		if (employees.length !== new Set(resolvedIds).size)
 			throw new ApiError(404, "Pegawai tidak ditemukan");
-		const shiftsData = await this.db
-			.select()
-			.from(schema.shifts)
-			.where(inArray(schema.shifts.id, shiftIds));
-		const today = new Date().toLocaleDateString("en-CA");
-		const assignmentGroupId = randomUUID();
 		await this.db.transaction(async (tx) => {
-			await tx.insert(schema.employeeShiftAssignments).values(
-				resolvedIds.flatMap((employeeId) =>
-					shiftIds.map((shiftId) => {
-						const shift = shiftsData.find((s) => s.id === shiftId);
-						return {
-							employeeId,
-							shiftId,
-							assignmentGroupId,
-							startDate: shift?.effectiveFrom ?? today,
-							endDate: shift?.effectiveTo ?? null,
-						};
-					}),
-				),
-			);
+			await this.replaceShiftAssignments(tx, resolvedIds, shiftIds);
 			await tx
 				.update(schema.employees)
 				.set({ shiftIds, updatedAt: new Date() })
@@ -499,29 +535,86 @@ export class ShiftsService {
 			effectiveTo: data.effectiveTo || null,
 		};
 	}
+	private assertValidEffectiveRange(
+		effectiveFrom?: string | null,
+		effectiveTo?: string | null,
+	) {
+		if (!effectiveFrom || !effectiveTo) return;
+		try {
+			assertValidShiftAssignmentRange(effectiveFrom, effectiveTo);
+		} catch (error) {
+			throw new ApiError(
+				400,
+				error instanceof Error
+					? error.message
+					: "Rentang tanggal shift tidak valid",
+			);
+		}
+	}
 	async create(data: CreateShift) {
+		const sanitized = this.sanitizeShiftData(data);
+		this.assertValidEffectiveRange(
+			sanitized.effectiveFrom,
+			sanitized.effectiveTo,
+		);
 		const [result] = await this.db
 			.insert(schema.shifts)
-			.values(this.sanitizeShiftData(data))
+			.values(sanitized)
 			.returning();
 		return result;
 	}
 	async update(id: number, data: UpdateShift) {
-		const [result] = await this.db
-			.update(schema.shifts)
-			.set({ ...this.sanitizeShiftData(data), updatedAt: new Date() })
-			.where(eq(schema.shifts.id, id))
-			.returning();
-		if (!result) throw new ApiError(404, `Shift with ID ${id} not found`);
-		return result;
+		const sanitized = this.sanitizeShiftData(data);
+		this.assertValidEffectiveRange(
+			sanitized.effectiveFrom,
+			sanitized.effectiveTo,
+		);
+		return this.db.transaction(async (tx) => {
+			const [result] = await tx
+				.update(schema.shifts)
+				.set({ ...sanitized, updatedAt: new Date() })
+				.where(eq(schema.shifts.id, id))
+				.returning();
+			if (!result) throw new ApiError(404, `Shift with ID ${id} not found`);
+			await tx
+				.update(schema.employeeShiftAssignments)
+				.set({
+					startDate: result.effectiveFrom ?? "1970-01-01",
+					endDate: result.effectiveTo ?? null,
+				})
+				.where(eq(schema.employeeShiftAssignments.shiftId, id));
+			return result;
+		});
 	}
 	async remove(id: number) {
-		const [result] = await this.db
-			.delete(schema.shifts)
-			.where(eq(schema.shifts.id, id))
-			.returning();
-		if (!result) throw new ApiError(404, `Shift with ID ${id} not found`);
-		return { message: "Shift deleted successfully" };
+		return this.db.transaction(async (tx) => {
+			await tx
+				.delete(schema.employeeShiftAssignments)
+				.where(eq(schema.employeeShiftAssignments.shiftId, id));
+			const affectedEmployees = await tx
+				.select({
+					id: schema.employees.id,
+					shiftIds: schema.employees.shiftIds,
+				})
+				.from(schema.employees);
+			for (const emp of affectedEmployees) {
+				if (emp.shiftIds.includes(id)) {
+					await tx
+						.update(schema.employees)
+						.set({
+							shiftIds: emp.shiftIds.filter((shiftId) => shiftId !== id),
+							updatedAt: new Date(),
+						})
+						.where(eq(schema.employees.id, emp.id));
+				}
+			}
+			const [result] = await tx
+				.delete(schema.shifts)
+				.where(eq(schema.shifts.id, id))
+				.returning();
+			if (!result) throw new ApiError(404, `Shift with ID ${id} not found`);
+			return { message: "Shift deleted successfully" };
+		});
 	}
 }
 
@@ -829,13 +922,18 @@ export class AttendanceLogsService {
 		const query = this.db
 			.select({
 				id: schema.attendanceLogs.id,
+				employeeId: schema.attendanceLogs.employeeId,
+				deviceId: schema.attendanceLogs.deviceId,
 				timestamp: schema.attendanceLogs.timestamp,
 				type: schema.attendanceLogs.type,
 				status: schema.attendanceLogs.status,
 				photoUrl: schema.attendanceLogs.photoUrl,
+				verified: schema.attendanceLogs.verified,
 				employee: {
 					name: schema.employees.name,
 					employeeCode: schema.employees.employeeCode,
+					department: schema.employees.department,
+					position: schema.employees.position,
 				},
 				device: {
 					name: schema.devices.name,
@@ -1007,22 +1105,30 @@ export class AttendanceLogsService {
 		const workbook = new Workbook(),
 			sheet = workbook.addWorksheet("Log Absensi");
 		sheet.columns = [
-			{ header: "WAKTU", key: "timestamp", width: 22 },
+			{ header: "WAKTU (WIB)", key: "timestamp", width: 22 },
 			{ header: "NIP", key: "code", width: 18 },
 			{ header: "PEGAWAI", key: "name", width: 30 },
 			{ header: "TIPE", key: "type", width: 10 },
-			{ header: "STATUS", key: "status", width: 14 },
+			{ header: "STATUS", key: "status", width: 16 },
 			{ header: "PERANGKAT", key: "device", width: 24 },
+			{ header: "VERIFIKASI", key: "verified", width: 16 },
 		];
+		const statusLabel: Record<string, string> = {
+			PRESENT: "Tepat Waktu",
+			LATE: "Terlambat",
+			EARLY_OUT: "Pulang Cepat",
+			ABSENT: "Alpa",
+		};
 		const result = await this.findAll({ ...filter, page: 1, limit: 10000 });
 		for (const row of result.data)
 			sheet.addRow({
-				timestamp: row.timestamp,
+				timestamp: `${timezoneDate(row.timestamp)} ${new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }).format(row.timestamp)}`,
 				code: row.employee?.employeeCode ?? "-",
 				name: row.employee?.name ?? "-",
-				type: row.type,
-				status: row.status,
-				device: row.device?.name ?? "Manual",
+				type: row.type === "IN" ? "MASUK" : "KELUAR",
+				status: statusLabel[row.status] ?? row.status,
+				device: row.device?.name ?? (row.verified ? "Mesin ADMS" : "Manual"),
+				verified: row.verified ? "Terverifikasi" : "Manual",
 			});
 		return workbook;
 	}
@@ -1078,8 +1184,8 @@ export class AttendanceLogsService {
 		});
 	}
 	async removeByDate(employeeId: number, dateStr: string) {
-		const start = new Date(`${dateStr}T00:00:00`);
-		const end = new Date(`${dateStr}T23:59:59.999`);
+		const start = new Date(`${dateStr}T00:00:00.000+07:00`);
+		const end = new Date(`${dateStr}T23:59:59.999+07:00`);
 		return this.db.transaction(async (tx) => {
 			await assertJaspelPeriodMutable(tx, start);
 			const deleted = await tx
@@ -1305,8 +1411,124 @@ export class LeavesService {
 	}
 }
 
+export function matchesEmployeeCode(
+	storedCode: string,
+	providedCode: string,
+): boolean {
+	const a = Buffer.from(storedCode.trim().toLowerCase(), "utf8");
+	const b = Buffer.from(providedCode.trim().toLowerCase(), "utf8");
+	if (a.length === 0 || a.length !== b.length) return false;
+	return timingSafeEqual(a, b);
+}
+
+export function buildPublicSelfCheckPayload(input: {
+	institutionName: string;
+	employee: {
+		id: number;
+		name: string;
+		department: string | null;
+		position: string | null;
+	};
+	todayDate: string;
+	todayEntry: {
+		date: string;
+		isWorkDay: boolean;
+		isHoliday: boolean;
+		shiftName: string | null;
+		shiftStart: string | null;
+		shiftEnd: string | null;
+		clockIn: string | null;
+		clockOut: string | null;
+		status: string;
+		lateMinutes: number;
+		earlyOutMinutes: number;
+	} | null;
+	shifts: Array<{
+		id: number;
+		name: string;
+		startTime: string;
+		endTime: string;
+		isOvernight: boolean;
+		isFlexible: boolean;
+		daysOfWeek: number[];
+	}>;
+	month: number;
+	year: number;
+	monthlyRecap?: {
+		totalPresent: number;
+		totalLate: number;
+		totalAbsent: number;
+		totalLeave: number;
+		days: Array<{
+			date: string;
+			isWorkDay: boolean;
+			isHoliday: boolean;
+			shiftName: string | null;
+			clockIn: string | null;
+			clockOut: string | null;
+			status: string;
+			lateMinutes: number;
+			earlyOutMinutes: number;
+		}>;
+	};
+}) {
+	// Privacy contract: strictly omit Jaspel figures, employeeCode/NIP, and photoUrl
+	return {
+		institutionName: input.institutionName,
+		employee: {
+			id: input.employee.id,
+			name: input.employee.name,
+			department: input.employee.department ?? null,
+			position: input.employee.position ?? null,
+		},
+		today: {
+			date: input.todayDate,
+			status: input.todayEntry?.status ?? "-",
+			isWorkDay: input.todayEntry?.isWorkDay ?? false,
+			isHoliday: input.todayEntry?.isHoliday ?? false,
+			shiftName: input.todayEntry?.shiftName ?? null,
+			shiftStart: input.todayEntry?.shiftStart ?? null,
+			shiftEnd: input.todayEntry?.shiftEnd ?? null,
+			clockIn: input.todayEntry?.clockIn ?? null,
+			clockOut: input.todayEntry?.clockOut ?? null,
+			lateMinutes: input.todayEntry?.lateMinutes ?? 0,
+			earlyOutMinutes: input.todayEntry?.earlyOutMinutes ?? 0,
+		},
+		shifts: input.shifts.map((shift) => ({
+			id: shift.id,
+			name: shift.name,
+			startTime: shift.startTime,
+			endTime: shift.endTime,
+			isOvernight: shift.isOvernight,
+			isFlexible: shift.isFlexible,
+			daysOfWeek: shift.daysOfWeek,
+		})),
+		monthlyRecap: {
+			month: input.month,
+			year: input.year,
+			totalPresent: input.monthlyRecap?.totalPresent ?? 0,
+			totalLate: input.monthlyRecap?.totalLate ?? 0,
+			totalAbsent: input.monthlyRecap?.totalAbsent ?? 0,
+			totalLeave: input.monthlyRecap?.totalLeave ?? 0,
+			days: (input.monthlyRecap?.days ?? []).map((day) => ({
+				date: day.date,
+				isWorkDay: day.isWorkDay,
+				isHoliday: day.isHoliday,
+				shiftName: day.shiftName,
+				clockIn: day.clockIn,
+				clockOut: day.clockOut,
+				status: day.status,
+				lateMinutes: day.lateMinutes,
+				earlyOutMinutes: day.earlyOutMinutes,
+			})),
+		},
+	};
+}
+
+export const DEFAULT_INSTITUTION_NAME = "Puskesmas & Layanan Kesehatan";
 const SECRET_KEYS = new Set(["TELEGRAM_TOKEN", "HOLIDAY_API_KEY"]);
 const SETTING_KEYS = new Set([
+	"INSTITUTION_NAME",
 	"TELEGRAM_TOKEN",
 	"TELEGRAM_CHAT_ID",
 	"TELEGRAM_NOTIFY_ATTENDANCE",
@@ -1316,6 +1538,10 @@ const SETTING_KEYS = new Set([
 ]);
 export class SettingsService {
 	constructor(private db: Db) {}
+	async getInstitutionName() {
+		const value = (await this.get("INSTITUTION_NAME"))?.trim();
+		return value || DEFAULT_INSTITUTION_NAME;
+	}
 	async getAll() {
 		return (await this.db.select().from(schema.settings)).map((setting) => ({
 			...setting,
@@ -1489,6 +1715,10 @@ function timezoneDate(value: Date) {
 function scanMinutes(value: Date) {
 	return parseTime(formatTime(value));
 }
+function weekdayFromDateStr(dateStr: string) {
+	const [y = 0, m = 1, d = 1] = dateStr.split("-").map(Number);
+	return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+}
 export class ReportsService {
 	constructor(private db: DbExecutor) {}
 	async getAvailablePeriods() {
@@ -1542,6 +1772,8 @@ export class ReportsService {
 			.select()
 			.from(schema.employeeShiftAssignments)
 			.where(inArray(schema.employeeShiftAssignments.employeeId, employeeIds));
+		const monthPad = String(month).padStart(2, "0");
+		const dayPad = String(daysInMonth).padStart(2, "0");
 		const logs = await this.db
 			.select()
 			.from(schema.attendanceLogs)
@@ -1549,8 +1781,8 @@ export class ReportsService {
 				and(
 					between(
 						schema.attendanceLogs.timestamp,
-						new Date(year, month - 1, 1),
-						new Date(year, month, 0, 23, 59, 59, 999),
+						new Date(`${year}-${monthPad}-01T00:00:00+07:00`),
+						new Date(`${year}-${monthPad}-${dayPad}T23:59:59.999+07:00`),
 					),
 					inArray(schema.attendanceLogs.employeeId, employeeIds),
 				),
@@ -1591,8 +1823,8 @@ export class ReportsService {
 				totalEarlyOutMinutesSum = 0;
 			const days = [];
 			for (let day = 1; day <= daysInMonth; day++) {
-				const date = new Date(year, month - 1, day);
 				const dateStr = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+				const weekday = weekdayFromDateStr(dateStr);
 				const employeeAssignments = shiftAssignments.filter(
 					(assignment) => assignment.employeeId === employee.id,
 				);
@@ -1612,7 +1844,7 @@ export class ReportsService {
 							(s) =>
 								applicableShiftIds.includes(s.id) &&
 								s.isActive &&
-								s.workDays.includes(date.getDay()) &&
+								s.workDays.includes(weekday) &&
 								(!s.effectiveFrom || dateStr >= s.effectiveFrom) &&
 								(!s.effectiveTo || dateStr <= s.effectiveTo),
 						)
@@ -1759,6 +1991,10 @@ export class ReportsService {
 					date: dateStr,
 					isWorkDay,
 					isHoliday,
+					shiftId: shift?.id ?? null,
+					shiftName: shift?.name ?? null,
+					shiftStart: shift?.startTime ?? null,
+					shiftEnd: shift?.endTime ?? null,
 					clockIn: inLog ? formatTime(inLog.timestamp) : null,
 					clockOut: outLog ? formatTime(outLog.timestamp) : null,
 					inLogId: inLog?.id ?? null,
@@ -1768,12 +2004,18 @@ export class ReportsService {
 					earlyOutMinutes,
 				});
 			}
+			const matchedShiftNames = Array.from(
+				new Set(
+					days.map((d) => d.shiftName).filter((n): n is string => Boolean(n)),
+				),
+			);
 			return {
 				id: employee.id,
 				name: employee.name,
 				employeeCode: employee.employeeCode,
 				department: employee.department ?? "",
 				shiftName:
+					matchedShiftNames.join(", ") ||
 					shifts
 						.filter(
 							(s) =>
@@ -1788,7 +2030,8 @@ export class ReportsService {
 									: employee.shiftIds.includes(s.id)) && s.isActive,
 						)
 						.map((s) => s.name)
-						.join(", ") || "-",
+						.join(", ") ||
+					"-",
 				days,
 				totalPresent,
 				totalLate,
@@ -1849,6 +2092,130 @@ export class ReportsService {
 			})),
 			meta: recap.meta,
 		};
+	}
+	async searchPublicEmployees(query = "") {
+		const trimmed = query.trim();
+		const where = and(
+			eq(schema.employees.isActive, true),
+			trimmed ? ilike(schema.employees.name, `%${trimmed}%`) : undefined,
+		);
+		const rows = await this.db
+			.select({
+				id: schema.employees.id,
+				name: schema.employees.name,
+				department: schema.employees.department,
+				position: schema.employees.position,
+			})
+			.from(schema.employees)
+			.where(where)
+			.orderBy(asc(schema.employees.name))
+			.limit(15);
+		return rows.map((row) => ({
+			id: row.id,
+			name: row.name,
+			department: row.department ?? null,
+			position: row.position ?? null,
+		}));
+	}
+	async verifyEmployeeSelfCheck(input: {
+		employeeId: number;
+		employeeCode: string;
+		month?: number;
+		year?: number;
+		institutionName: string;
+	}) {
+		const [employee] = await this.db
+			.select({
+				id: schema.employees.id,
+				name: schema.employees.name,
+				employeeCode: schema.employees.employeeCode,
+				department: schema.employees.department,
+				position: schema.employees.position,
+				shiftIds: schema.employees.shiftIds,
+				isActive: schema.employees.isActive,
+			})
+			.from(schema.employees)
+			.where(
+				and(
+					eq(schema.employees.id, input.employeeId),
+					eq(schema.employees.isActive, true),
+				),
+			);
+		if (
+			!employee ||
+			!matchesEmployeeCode(employee.employeeCode, input.employeeCode)
+		) {
+			throw new ApiError(
+				401,
+				"Data pegawai atau NIP/kode pegawai tidak cocok.",
+			);
+		}
+
+		const todayStr = new Intl.DateTimeFormat("en-CA", {
+			timeZone: "Asia/Jakarta",
+		}).format(new Date());
+		const todayParts = todayStr.split("-").map(Number);
+		const todayYear = todayParts[0] ?? new Date().getFullYear();
+		const todayMonth = todayParts[1] ?? new Date().getMonth() + 1;
+		const targetMonth = input.month ?? todayMonth;
+		const targetYear = input.year ?? todayYear;
+
+		const [monthlyRows, todayRows, allShifts, assignments] = await Promise.all([
+			this.buildDailyRecap(targetMonth, targetYear, {
+				employeeId: employee.id,
+				page: 1,
+				limit: 1,
+			}),
+			targetMonth === todayMonth && targetYear === todayYear
+				? Promise.resolve(null)
+				: this.buildDailyRecap(todayMonth, todayYear, {
+						employeeId: employee.id,
+						page: 1,
+						limit: 1,
+					}),
+			this.db.select().from(schema.shifts),
+			this.db
+				.select()
+				.from(schema.employeeShiftAssignments)
+				.where(eq(schema.employeeShiftAssignments.employeeId, employee.id)),
+		]);
+
+		const monthlyRecap = monthlyRows[0];
+		const currentMonthRecap = todayRows ? todayRows[0] : monthlyRecap;
+		const todayEntry =
+			currentMonthRecap?.days.find((d) => d.date === todayStr) ?? null;
+
+		const activeShiftIds = new Set<number>([
+			...(employee.shiftIds ?? []),
+			...assignments
+				.filter(
+					(a) =>
+						a.startDate <= todayStr && (!a.endDate || a.endDate >= todayStr),
+				)
+				.map((a) => a.shiftId),
+		]);
+		const employeeShifts = allShifts
+			.filter((s) => activeShiftIds.has(s.id))
+			.map((s) => ({
+				id: s.id,
+				name: s.name,
+				startTime: s.startTime,
+				endTime: s.endTime,
+				isOvernight: s.endTime < s.startTime,
+				isFlexible: false,
+				daysOfWeek: s.workDays ?? [],
+			}));
+
+		return buildPublicSelfCheckPayload({
+			institutionName: input.institutionName,
+			employee,
+			todayDate: todayStr,
+			todayEntry,
+			shifts: employeeShifts,
+			month: targetMonth,
+			year: targetYear,
+			monthlyRecap,
+		});
 	}
 	async generateExcel(month: number, year: number) {
 		const recaps = await this.buildDailyRecap(month, year);
@@ -3365,7 +3732,8 @@ export class ShiftEngineService {
 		timestamp: Date;
 		type: "IN" | "OUT";
 	}) {
-		const date = `${input.timestamp.getFullYear()}-${String(input.timestamp.getMonth() + 1).padStart(2, "0")}-${String(input.timestamp.getDate()).padStart(2, "0")}`;
+		const date = timezoneDate(input.timestamp);
+		const weekday = weekdayFromDateStr(date);
 		if (
 			(
 				await this.db
@@ -3410,7 +3778,7 @@ export class ShiftEngineService {
 		const shift = shifts
 			.filter(
 				(s) =>
-					s.workDays.includes(input.timestamp.getDay()) &&
+					s.workDays.includes(weekday) &&
 					(!s.effectiveFrom || date >= s.effectiveFrom) &&
 					(!s.effectiveTo || date <= s.effectiveTo),
 			)
@@ -3420,7 +3788,7 @@ export class ShiftEngineService {
 					a.id - b.id,
 			)[0];
 		if (!shift) return "PRESENT" as const;
-		const scan = input.timestamp.getHours() * 60 + input.timestamp.getMinutes();
+		const scan = scanMinutes(input.timestamp);
 		if (input.type === "IN") {
 			if (shift.minInTime && scan < parseTime(shift.minInTime))
 				return "ABSENT" as const;
@@ -3782,10 +4150,11 @@ export class AdmsService {
 					: eq(schema.devices.serialNumber, sn),
 			);
 		let queued = 0;
+		const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
 		this.logger.info(
-			`[ATTLOG] handleLogData sn=${sn} deviceId=${deviceId ?? "none"} lines=${raw.split("\n").filter(Boolean).length}`,
+			`[ATTLOG] handleLogData sn=${sn} deviceId=${deviceId ?? "none"} lines=${lines.length}`,
 		);
-		for (const line of raw.split("\n").filter(Boolean)) {
+		for (const line of lines) {
 			try {
 				let pin: string | undefined;
 				let timestamp: Date;
@@ -3803,13 +4172,18 @@ export class AdmsService {
 					pin = fields.PIN || fields.Pin;
 					const time = fields.Time || fields.time;
 					if (!pin || !time) continue;
-					timestamp = new Date(time);
-					type = fields.type === "1" || fields.Type === "1" ? "OUT" : "IN";
+					timestamp = parseDeviceTimestamp(time, device?.deviceTimezone);
+					const rawType =
+						fields.type ?? fields.Type ?? fields.status ?? fields.Status;
+					type = rawType === "1" ? "OUT" : "IN";
 				} else {
 					const parts = line.split("	");
-					if (parts.length < 5) continue;
+					if (parts.length < 3) continue;
 					pin = parts[0]?.trim();
-					timestamp = new Date(parts[1]?.trim() ?? "");
+					timestamp = parseDeviceTimestamp(
+						parts[1]?.trim() ?? "",
+						device?.deviceTimezone,
+					);
 					type = parts[2]?.trim() === "0" ? ("IN" as const) : ("OUT" as const);
 				}
 				if (!pin || Number.isNaN(timestamp.getTime())) continue;

@@ -5,11 +5,11 @@ const Table = React.forwardRef<
 	HTMLTableElement,
 	React.HTMLAttributes<HTMLTableElement>
 >(({ className, ...props }, ref) => (
-	<div className="relative w-full max-w-full min-w-0 overflow-x-auto overscroll-x-contain border border-border bg-card">
+	<div className="relative w-full max-w-full min-w-0 overflow-x-auto overscroll-x-contain rounded-[8px] border border-border bg-card">
 		<table
 			ref={ref}
 			className={cn(
-				"w-full min-w-max caption-bottom text-sm border-collapse",
+				"w-full min-w-max caption-bottom text-[13px] border-collapse tabular-nums",
 				className,
 			)}
 			{...props}

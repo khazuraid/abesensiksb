@@ -84,11 +84,19 @@ export default function EmployeesPage() {
 	});
 	const shifts = shiftsResponse?.data || [];
 
+	const invalidateRecapQueries = () => {
+		queryClient.invalidateQueries({ queryKey: ["employees"] });
+		queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
+		queryClient.invalidateQueries({ queryKey: ["daily-recap"] });
+		queryClient.invalidateQueries({ queryKey: ["daily-recap-detail"] });
+		queryClient.invalidateQueries({ queryKey: ["reports"] });
+		queryClient.invalidateQueries({ queryKey: ["jaspel"] });
+	};
+
 	const createMutation = useMutation({
 		mutationFn: (data: CreateEmployee) => api.post("/employees", data),
 		onSuccess: () => {
-			queryClient.invalidateQueries({ queryKey: ["employees"] });
-			queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
+			invalidateRecapQueries();
 			setIsFormOpen(false);
 			toast.success("Pegawai berhasil ditambahkan");
 		},
@@ -101,8 +109,7 @@ export default function EmployeesPage() {
 		mutationFn: ({ id, data }: { id: number; data: UpdateEmployee }) =>
 			api.put(`/employees/${id}`, data),
 		onSuccess: () => {
-			queryClient.invalidateQueries({ queryKey: ["employees"] });
-			queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
+			invalidateRecapQueries();
 			setIsFormOpen(false);
 			setSelectedEmployee(null);
 			toast.success("Data pegawai berhasil diperbarui");
@@ -115,8 +122,7 @@ export default function EmployeesPage() {
 	const deleteMutation = useMutation({
 		mutationFn: (id: number) => api.delete(`/employees/${id}`),
 		onSuccess: () => {
-			queryClient.invalidateQueries({ queryKey: ["employees"] });
-			queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
+			invalidateRecapQueries();
 			toast.success("Pegawai berhasil dihapus");
 		},
 		onError: (err: any) => {
@@ -137,12 +143,12 @@ export default function EmployeesPage() {
 			return (await api.patch("/employees/bulk/shift", payload)).data;
 		},
 		onSuccess: () => {
-			queryClient.invalidateQueries({ queryKey: ["employees"] });
+			invalidateRecapQueries();
 			setIsBulkShiftOpen(false);
 			setSelectedIds([]);
 			setBulkShiftIds([]);
 			setBulkShiftAll(false);
-			toast.success("Berhasil memperbarui shift pegawai terpilih");
+			toast.success("Shift pegawai diperbarui dan disinkronkan ke rekap");
 		},
 		onError: (err: any) => {
 			setBulkShiftError(
@@ -239,7 +245,7 @@ export default function EmployeesPage() {
 			)}
 
 			{/* Data Table Section */}
-			<div className="border border-border bg-card">
+			<div className="overflow-hidden rounded-[8px] border border-border bg-card [&>div]:rounded-none [&>div]:border-0">
 				{/* Level 2: Toolbar Row */}
 				<div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 border-b border-border bg-muted/30 p-3.5">
 					<div className="relative w-full sm:w-72">
@@ -282,7 +288,7 @@ export default function EmployeesPage() {
 											setSelectedIds([]);
 										}
 									}}
-									className="h-4 w-4 cursor-pointer accent-emerald-600 rounded-none"
+									className="h-4 w-4 cursor-pointer accent-primary rounded-[4px]"
 									aria-label="Pilih semua"
 								/>
 							</TableHead>
@@ -342,7 +348,7 @@ export default function EmployeesPage() {
 															);
 														}
 													}}
-													className="h-4 w-4 cursor-pointer accent-emerald-600 rounded-none"
+													className="h-4 w-4 cursor-pointer accent-primary rounded-[4px]"
 												/>
 											</TableCell>
 											<TableCell className="p-0 text-center text-muted-foreground">
@@ -414,7 +420,7 @@ export default function EmployeesPage() {
 										{isExpanded && (
 											<TableRow className="bg-muted/30 border-b border-border/80">
 												<TableCell colSpan={8} className="p-5">
-													<div className="grid grid-cols-1 md:grid-cols-3 gap-4 border border-border bg-card p-4">
+													<div className="grid grid-cols-1 md:grid-cols-3 gap-4 rounded-[8px] border border-border bg-card p-4">
 														<div className="space-y-1">
 															<span className="text-[10px] uppercase font-mono tracking-wider text-muted-foreground">
 																Identitas Kepegawaian & ADMS
@@ -464,16 +470,14 @@ export default function EmployeesPage() {
 				</Table>
 
 				{/* Pagination */}
-				<div className="p-3 border-t border-border bg-card">
-					<PaginationControls
-						meta={response?.meta}
-						onPageChange={(next) => {
-							setSelectedIds([]);
-							setPage(next);
-						}}
-						disabled={isFetching}
-					/>
-				</div>
+				<PaginationControls
+					meta={response?.meta}
+					onPageChange={(next) => {
+						setSelectedIds([]);
+						setPage(next);
+					}}
+					disabled={isFetching}
+				/>
 			</div>
 
 			{/* Employee Form Modal */}

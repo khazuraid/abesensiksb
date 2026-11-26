@@ -37,17 +37,17 @@ export function Modal({
 	return (
 		<DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
 			<DialogPrimitive.Portal>
-				<DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[2px] data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
+				<DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-[1.5px] transition-opacity duration-150" />
 				<DialogPrimitive.Content
 					className={cn(
-						"fixed left-[50%] top-[50%] z-50 flex flex-col w-[calc(100%-2rem)] max-h-[90vh] translate-x-[-50%] translate-y-[-50%] rounded-none border border-border bg-card p-0 shadow-none duration-150 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95",
+						"fixed left-[50%] top-[50%] z-50 flex flex-col w-[calc(100%-2rem)] max-h-[90vh] translate-x-[-50%] translate-y-[-50%] rounded-[10px] border border-border bg-card p-0 shadow-[var(--shadow-overlay)] [animation:modal-enter_180ms_var(--ease-out)]",
 						maxWidthMap[maxWidth],
 					)}
 				>
 					{/* Fixed Header */}
 					<div className="flex items-center justify-between border-b border-border px-6 py-4">
 						<div>
-							<DialogPrimitive.Title className="text-base font-bold text-foreground">
+							<DialogPrimitive.Title className="text-[15px] font-semibold tracking-[-0.01em] text-foreground">
 								{title}
 							</DialogPrimitive.Title>
 							{description && (
@@ -56,7 +56,7 @@ export function Modal({
 								</DialogPrimitive.Description>
 							)}
 						</div>
-						<DialogPrimitive.Close className="p-1 border border-transparent text-muted-foreground transition-colors hover:border-border hover:bg-muted hover:text-foreground">
+						<DialogPrimitive.Close className="p-1.5 rounded-[6px] border border-transparent text-muted-foreground transition-colors hover:border-border hover:bg-muted hover:text-foreground">
 							<X className="h-4 w-4" />
 							<span className="sr-only">Tutup</span>
 						</DialogPrimitive.Close>
