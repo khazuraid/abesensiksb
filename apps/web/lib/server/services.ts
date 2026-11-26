@@ -1719,6 +1719,61 @@ function weekdayFromDateStr(dateStr: string) {
 	const [y = 0, m = 1, d = 1] = dateStr.split("-").map(Number);
 	return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
 }
+export interface ShiftWindowConfig {
+	startTime: string;
+	endTime: string;
+	minInTime?: string | null;
+	maxLateTime?: string | null;
+	minOutTime?: string | null;
+	maxOutTime?: string | null;
+}
+export function resolveShiftDayLogs<
+	T extends { id: number; timestamp: Date; type?: string | null },
+>(
+	dayLogs: T[],
+	shift: ShiftWindowConfig | null,
+): { inLog: T | undefined; outLog: T | undefined } {
+	if (!shift || !dayLogs.length) {
+		return { inLog: undefined, outLog: undefined };
+	}
+	const sortedLogs = [...dayLogs].sort(
+		(a, b) => a.timestamp.getTime() - b.timestamp.getTime(),
+	);
+	const startMinutes = parseTime(shift.startTime);
+	const endMinutes = parseTime(shift.endTime);
+	const midpoint = Math.floor((startMinutes + endMinutes) / 2);
+	const inStart = shift.minInTime ? parseTime(shift.minInTime) : 0;
+	const inEnd = shift.maxLateTime ? parseTime(shift.maxLateTime) : midpoint;
+	const outStart = shift.minOutTime ? parseTime(shift.minOutTime) : midpoint;
+	const outEnd = shift.maxOutTime ? parseTime(shift.maxOutTime) : 1439;
+
+	const inCandidates = sortedLogs.filter((log) => {
+		const scan = scanMinutes(log.timestamp);
+		return scan >= inStart && scan <= inEnd;
+	});
+	const outCandidates = sortedLogs.filter((log) => {
+		const scan = scanMinutes(log.timestamp);
+		return scan >= outStart && scan <= outEnd;
+	});
+
+	let inLog = inCandidates[0];
+	let outLog = outCandidates[outCandidates.length - 1];
+
+	if (inLog && outLog && inLog.id === outLog.id) {
+		const scanTime = scanMinutes(inLog.timestamp);
+		if (scanTime < midpoint) {
+			outLog = undefined;
+		} else if (scanTime > midpoint) {
+			inLog = undefined;
+		} else if (inLog.type === "OUT") {
+			inLog = undefined;
+		} else {
+			outLog = undefined;
+		}
+	}
+
+	return { inLog, outLog };
+}
 export class ReportsService {
 	constructor(private db: DbExecutor) {}
 	async getAvailablePeriods() {
@@ -1838,23 +1893,20 @@ export class ReportsService {
 				const applicableShiftIds = datedShiftIds.length
 					? datedShiftIds
 					: employee.shiftIds;
-				const shift =
-					shifts
-						.filter(
-							(s) =>
-								applicableShiftIds.includes(s.id) &&
-								s.isActive &&
-								s.workDays.includes(weekday) &&
-								(!s.effectiveFrom || dateStr >= s.effectiveFrom) &&
-								(!s.effectiveTo || dateStr <= s.effectiveTo),
-						)
-						.sort(
-							(a, b) =>
-								(b.effectiveFrom ?? "").localeCompare(a.effectiveFrom ?? "") ||
-								a.id - b.id,
-						)[0] ?? null;
-				const isHoliday = holidays.has(dateStr),
-					isWorkDay = Boolean(shift) && !isHoliday;
+				const candidateShifts = shifts
+					.filter(
+						(s) =>
+							applicableShiftIds.includes(s.id) &&
+							s.isActive &&
+							s.workDays.includes(weekday) &&
+							(!s.effectiveFrom || dateStr >= s.effectiveFrom) &&
+							(!s.effectiveTo || dateStr <= s.effectiveTo),
+					)
+					.sort(
+						(a, b) =>
+							(b.effectiveFrom ?? "").localeCompare(a.effectiveFrom ?? "") ||
+							a.id - b.id,
+					);
 				const dayLogs = logs
 					.filter(
 						(log) =>
@@ -1863,79 +1915,23 @@ export class ReportsService {
 					)
 					.sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
 
-				let inLog: (typeof dayLogs)[number] | undefined;
-				let outLog: (typeof dayLogs)[number] | undefined;
-
-				if (shift) {
-					const startMinutes = parseTime(shift.startTime);
-					const endMinutes = parseTime(shift.endTime);
-					const midpoint = Math.floor((startMinutes + endMinutes) / 2);
-					const inStart = shift.minInTime ? parseTime(shift.minInTime) : 0;
-					const inEnd = shift.maxLateTime
-						? parseTime(shift.maxLateTime)
-						: midpoint;
-					const outStart = shift.minOutTime
-						? parseTime(shift.minOutTime)
-						: midpoint;
-					const outEnd = shift.maxOutTime ? parseTime(shift.maxOutTime) : 1439;
-
-					const inCandidates = dayLogs.filter((log) => {
-						const scan = scanMinutes(log.timestamp);
-						return scan >= inStart && scan <= inEnd;
-					});
-					const outCandidates = dayLogs.filter((log) => {
-						const scan = scanMinutes(log.timestamp);
-						return scan >= outStart && scan <= outEnd;
-					});
-
-					// `type` dari mesin fingerprint adalah penentu utama arah scan.
-					// Rentang jam hanya dipakai sebagai cadangan bila `type` tidak tersedia.
-					const typedIn = dayLogs.filter((log) => log.type === "IN");
-					const typedOut = dayLogs.filter((log) => log.type === "OUT");
-					if (typedIn.length || typedOut.length) {
-						inLog = typedIn[0];
-						outLog = typedOut[typedOut.length - 1];
-					} else if (dayLogs.length === 1) {
-						const singleScan = dayLogs[0]!;
-						const scanTime = scanMinutes(singleScan.timestamp);
-						if (scanTime < midpoint) {
-							inLog = singleScan;
-							outLog = undefined;
-						} else {
-							inLog = undefined;
-							outLog = singleScan;
+				let shift = candidateShifts[0] ?? null;
+				let { inLog, outLog } = resolveShiftDayLogs(dayLogs, shift);
+				if (candidateShifts.length > 1 && dayLogs.length > 0) {
+					let bestScore = (inLog ? 1 : 0) + (outLog ? 1 : 0);
+					for (const candidate of candidateShifts.slice(1)) {
+						const matched = resolveShiftDayLogs(dayLogs, candidate);
+						const score = (matched.inLog ? 1 : 0) + (matched.outLog ? 1 : 0);
+						if (score > bestScore) {
+							shift = candidate;
+							inLog = matched.inLog;
+							outLog = matched.outLog;
+							bestScore = score;
 						}
-					} else {
-						inLog = inCandidates[0];
-						outLog = outCandidates[outCandidates.length - 1];
-						if (inLog && outLog && inLog.id === outLog.id) {
-							const scanTime = scanMinutes(inLog.timestamp);
-							if (scanTime < midpoint) {
-								outLog = undefined;
-							} else {
-								inLog = undefined;
-							}
-						}
-					}
-				} else {
-					const typedIn = dayLogs.filter((log) => log.type === "IN");
-					const typedOut = dayLogs.filter((log) => log.type === "OUT");
-					if (typedIn.length || typedOut.length) {
-						inLog = typedIn[0];
-						outLog = typedOut[typedOut.length - 1];
-					} else {
-						inLog = dayLogs[0];
-						const lastLog =
-							dayLogs.length > 1 ? dayLogs[dayLogs.length - 1] : undefined;
-						outLog =
-							lastLog &&
-							inLog &&
-							lastLog.timestamp.getTime() - inLog.timestamp.getTime() >=
-								5 * 60_000
-								? lastLog
-								: undefined;
 					}
 				}
+				const isHoliday = holidays.has(dateStr),
+					isWorkDay = Boolean(shift) && !isHoliday;
 
 				let status: string,
 					lateMinutes = 0,

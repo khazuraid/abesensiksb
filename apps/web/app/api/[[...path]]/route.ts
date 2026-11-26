@@ -715,9 +715,15 @@ export async function PATCH(request: NextRequest) {
 }
 
 export async function PUT(request: NextRequest) {
+	const path = segments(request);
+	if (
+		path[0] !== "settings" &&
+		!(path[0] === "jaspel" && path[1] === "variables")
+	) {
+		return PATCH(request);
+	}
 	return handle(request, async ({ body }) => {
-		const path = segments(request),
-			user = await readValidSession(request);
+		const user = await readValidSession(request);
 		if (path[0] === "settings") {
 			requireRole(user, [...admin]);
 			return audited(
@@ -728,18 +734,15 @@ export async function PUT(request: NextRequest) {
 				() => settings.setBulk(z.record(z.string(), z.string()).parse(body)),
 			);
 		}
-		if (path[0] === "jaspel" && path[1] === "variables") {
-			requireRole(user, [...managers]);
-			const data = parseWith(jaspelVariableSchema, body);
-			return audited(
-				user.userId,
-				"UPDATE",
-				"jaspel-variables",
-				{ employeeId: idAt(path, 2) },
-				() => jaspel.updateVariable(idAt(path, 2), data),
-			);
-		}
-		throw new ApiError(404, "Route not found");
+		requireRole(user, [...managers]);
+		const data = parseWith(jaspelVariableSchema, body);
+		return audited(
+			user.userId,
+			"UPDATE",
+			"jaspel-variables",
+			{ employeeId: idAt(path, 2) },
+			() => jaspel.updateVariable(idAt(path, 2), data),
+		);
 	});
 }
 export async function DELETE(request: NextRequest) {

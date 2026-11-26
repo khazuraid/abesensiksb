@@ -328,7 +328,7 @@ export default function ShiftsPage() {
 
 	const updateMutation = useMutation({
 		mutationFn: ({ id, data }: { id: number; data: UpdateShift }) =>
-			api.put(`/shifts/${id}`, data),
+			api.patch(`/shifts/${id}`, data),
 		onSuccess: () => {
 			invalidateShiftDependents();
 			setIsModalOpen(false);

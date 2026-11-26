@@ -107,7 +107,7 @@ export default function EmployeesPage() {
 
 	const updateMutation = useMutation({
 		mutationFn: ({ id, data }: { id: number; data: UpdateEmployee }) =>
-			api.put(`/employees/${id}`, data),
+			api.patch(`/employees/${id}`, data),
 		onSuccess: () => {
 			invalidateRecapQueries();
 			setIsFormOpen(false);
