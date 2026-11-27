@@ -3,6 +3,7 @@
 import { useQuery } from "@tanstack/react-query";
 import {
 	Building2,
+	Calculator,
 	Eye,
 	FileSpreadsheet,
 	FileText,
@@ -33,6 +34,7 @@ import {
 	TableRow,
 } from "@/components/ui/table";
 import api from "@/lib/api";
+import { computePenalty, type PenaltyBreakdown } from "@/lib/pdf-design";
 
 interface MonthlyReport {
 	id: string;
@@ -43,6 +45,7 @@ interface MonthlyReport {
 	totalLate: number;
 	totalAbsent: number;
 	totalLeave: number;
+	penalty: PenaltyBreakdown;
 }
 
 interface DailyReportDay {
@@ -170,6 +173,7 @@ export default function ReportsPage() {
 				row.totalLate,
 				row.totalAbsent,
 				row.totalLeave,
+				`${row.penalty?.total ?? 0} hr`,
 			]);
 
 			(doc as any).autoTable({
@@ -185,18 +189,20 @@ export default function ReportsPage() {
 						"Telat",
 						"Alpa",
 						"Cuti",
+						"Potongan",
 					],
 				],
 				body: tableData,
 				columnStyles: {
 					0: { cellWidth: 30, halign: "center" },
-					1: { cellWidth: 140 },
+					1: { cellWidth: 120 },
 					2: { cellWidth: 70 },
-					3: { cellWidth: 90 },
-					4: { cellWidth: 45, halign: "center" },
-					5: { cellWidth: 45, halign: "center" },
-					6: { cellWidth: 45, halign: "center" },
-					7: { cellWidth: 45, halign: "center" },
+					3: { cellWidth: 75 },
+					4: { cellWidth: 40, halign: "center" },
+					5: { cellWidth: 40, halign: "center" },
+					6: { cellWidth: 40, halign: "center" },
+					7: { cellWidth: 40, halign: "center" },
+					8: { cellWidth: 50, halign: "center" },
 				},
 				didDrawPage: () => {
 					drawFooter(doc, pageWidth, pageHeight);
@@ -223,6 +229,15 @@ export default function ReportsPage() {
 	const totalAbsentSum = React.useMemo(
 		() => reportData.reduce((acc, r) => acc + (r.totalAbsent || 0), 0),
 		[reportData],
+	);
+	const totalPenaltySum = React.useMemo(
+		() => reportData.reduce((acc, r) => acc + (r.penalty?.total || 0), 0),
+		[reportData],
+	);
+	const detailPenalty = React.useMemo(
+		() =>
+			selectedEmployeeDetail ? computePenalty(selectedEmployeeDetail) : null,
+		[selectedEmployeeDetail],
 	);
 
 	return (
@@ -258,7 +273,7 @@ export default function ReportsPage() {
 			/>
 
 			{/* KPI Stat Cards */}
-			<div className="grid grid-cols-1 gap-4 sm:grid-cols-4">
+			<div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
 				<StatCard
 					title="Pegawai Terdata"
 					value={meta?.total ?? reportData.length}
@@ -282,6 +297,12 @@ export default function ReportsPage() {
 					value={totalAbsentSum}
 					icon={<UserX className="h-4 w-4 text-red-600" />}
 					description="Hari tanpa keterangan"
+				/>
+				<StatCard
+					title="Total Potongan"
+					value={`${totalPenaltySum} Hari`}
+					icon={<Calculator className="h-4 w-4 text-rose-600" />}
+					description="Akumulasi potongan halaman ini"
 				/>
 			</div>
 
@@ -357,6 +378,7 @@ export default function ReportsPage() {
 							<TableHead className="text-center">Terlambat</TableHead>
 							<TableHead className="text-center">Alpa</TableHead>
 							<TableHead className="text-center">Cuti / Izin</TableHead>
+							<TableHead className="text-center">Potongan</TableHead>
 							<TableHead className="text-right">Aksi</TableHead>
 						</TableRow>
 					</TableHeader>
@@ -364,13 +386,13 @@ export default function ReportsPage() {
 						{isLoading ? (
 							[1, 2, 3, 4, 5].map((k) => (
 								<TableRow key={k} className="animate-pulse">
-									<TableCell colSpan={8} className="h-12 bg-card" />
+									<TableCell colSpan={9} className="h-12 bg-card" />
 								</TableRow>
 							))
 						) : reportData.length === 0 ? (
 							<TableRow>
 								<TableCell
-									colSpan={8}
+									colSpan={9}
 									className="py-12 text-center text-xs text-muted-foreground"
 								>
 									Tidak ada rekaman data pada periode ini.
@@ -405,6 +427,17 @@ export default function ReportsPage() {
 									</TableCell>
 									<TableCell className="text-center font-mono text-xs font-bold text-sky-600 bg-sky-500/5">
 										{row.totalLeave}
+									</TableCell>
+									<TableCell className="text-center font-mono text-xs font-bold bg-rose-500/5">
+										<span
+											className={
+												(row.penalty?.total ?? 0) > 0
+													? "text-rose-700"
+													: "text-muted-foreground"
+											}
+										>
+											{row.penalty?.total ?? 0} hr
+										</span>
 									</TableCell>
 									<TableCell className="text-right">
 										<Button
@@ -483,6 +516,66 @@ export default function ReportsPage() {
 									</p>
 								</div>
 							</div>
+
+							{/* Rincian Potongan */}
+							{detailPenalty && (
+								<div className="rounded-[8px] border border-rose-200 bg-rose-50/60 p-3.5 space-y-2.5">
+									<div className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-200/80 pb-2">
+										<span className="text-xs font-semibold text-foreground">
+											Rincian Potongan (Hari)
+										</span>
+										<span className="font-mono text-sm font-bold text-rose-700">
+											Total Potongan: {detailPenalty.total} Hari
+										</span>
+									</div>
+									<div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+										<div className="rounded-[6px] border border-border bg-card p-2.5">
+											<p className="text-[10px] font-mono uppercase text-muted-foreground">
+												Akumulasi Telat + PC
+											</p>
+											<p className="mt-0.5 font-mono text-sm font-bold text-foreground">
+												{detailPenalty.penaltyMins} Hari
+											</p>
+											<p className="text-[10px] font-mono text-muted-foreground">
+												{detailPenalty.totalMins} mnt ÷ 420
+											</p>
+										</div>
+										<div className="rounded-[6px] border border-border bg-card p-2.5">
+											<p className="text-[10px] font-mono uppercase text-muted-foreground">
+												Lupa Absen
+											</p>
+											<p className="mt-0.5 font-mono text-sm font-bold text-foreground">
+												{detailPenalty.penaltyPunch} Hari
+											</p>
+											<p className="text-[10px] font-mono text-muted-foreground">
+												{detailPenalty.missed}× tidak lengkap ÷ 2
+											</p>
+										</div>
+										<div className="rounded-[6px] border border-border bg-card p-2.5">
+											<p className="text-[10px] font-mono uppercase text-muted-foreground">
+												Alpa
+											</p>
+											<p className="mt-0.5 font-mono text-sm font-bold text-red-600">
+												{detailPenalty.totalAbsent} Hari
+											</p>
+											<p className="text-[10px] font-mono text-muted-foreground">
+												Tanpa keterangan
+											</p>
+										</div>
+										<div className="rounded-[6px] border border-border bg-card p-2.5">
+											<p className="text-[10px] font-mono uppercase text-muted-foreground">
+												Cuti / Izin
+											</p>
+											<p className="mt-0.5 font-mono text-sm font-bold text-sky-600">
+												{detailPenalty.totalLeave} Hari
+											</p>
+											<p className="text-[10px] font-mono text-muted-foreground">
+												Disetujui
+											</p>
+										</div>
+									</div>
+								</div>
+							)}
 
 							{/* Tabel Harian Individu */}
 							<div className="overflow-hidden rounded-[8px] border border-border max-h-[50vh] overflow-y-auto [&>div]:rounded-none [&>div]:border-0">

@@ -17,6 +17,7 @@ import * as React from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import type { PenaltyBreakdown } from "@/lib/pdf-design";
 import { cn } from "@/lib/utils";
 
 interface PublicEmployeeOption {
@@ -70,6 +71,7 @@ interface SelfCheckResult {
 		totalLate: number;
 		totalAbsent: number;
 		totalLeave: number;
+		penalty: PenaltyBreakdown;
 		days: SelfCheckDay[];
 	};
 }
@@ -607,7 +609,7 @@ export function SelfCheckSection() {
 								</div>
 							</div>
 
-							<div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+							<div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
 								<div className="rounded-[6px] border border-[#bbf7d0] bg-[#f0fdf4] p-3">
 									<p className="text-[10px] font-mono uppercase tracking-wider text-[#15803d]">
 										Hadir
@@ -639,6 +641,74 @@ export function SelfCheckSection() {
 									<p className="mt-0.5 font-mono text-2xl font-bold tabular-nums text-[#b91c1c]">
 										{result.monthlyRecap.totalAbsent}
 									</p>
+								</div>
+								<div className="col-span-2 sm:col-span-1 rounded-[6px] border border-[#fecdd3] bg-[#fff1f2] p-3">
+									<p className="text-[10px] font-mono uppercase tracking-wider text-[#9f1239]">
+										Total Potongan
+									</p>
+									<p className="mt-0.5 font-mono text-2xl font-bold tabular-nums text-[#9f1239]">
+										{result.monthlyRecap.penalty.total}
+										<span className="ml-1 text-xs font-medium">hr</span>
+									</p>
+								</div>
+							</div>
+
+							<div className="rounded-[6px] border border-[#fecdd3] bg-[#fff1f2]/60 p-3.5 space-y-2.5">
+								<div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#fecdd3]/80 pb-2">
+									<p className="text-xs font-semibold text-foreground">
+										Rincian Potongan (Hari)
+									</p>
+									<p className="font-mono text-xs font-bold tabular-nums text-[#9f1239]">
+										Total: {result.monthlyRecap.penalty.total} Hari
+									</p>
+								</div>
+								<div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 text-xs">
+									<div className="rounded-[6px] border border-border bg-card p-2.5">
+										<p className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground">
+											Akumulasi Telat + PC
+										</p>
+										<p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-foreground">
+											{result.monthlyRecap.penalty.penaltyMins} Hari
+										</p>
+										<p className="text-[10px] font-mono text-muted-foreground">
+											{result.monthlyRecap.penalty.totalMins} mnt (
+											{result.monthlyRecap.penalty.totalLateMins}m telat +{" "}
+											{result.monthlyRecap.penalty.totalEarlyMins}m PC) ÷ 420
+										</p>
+									</div>
+									<div className="rounded-[6px] border border-border bg-card p-2.5">
+										<p className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground">
+											Lupa Absen
+										</p>
+										<p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-foreground">
+											{result.monthlyRecap.penalty.penaltyPunch} Hari
+										</p>
+										<p className="text-[10px] font-mono text-muted-foreground">
+											{result.monthlyRecap.penalty.missed}× tidak lengkap ÷ 2
+										</p>
+									</div>
+									<div className="rounded-[6px] border border-border bg-card p-2.5">
+										<p className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground">
+											Alpa
+										</p>
+										<p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-[#b91c1c]">
+											{result.monthlyRecap.penalty.totalAbsent} Hari
+										</p>
+										<p className="text-[10px] font-mono text-muted-foreground">
+											Tanpa keterangan
+										</p>
+									</div>
+									<div className="rounded-[6px] border border-border bg-card p-2.5">
+										<p className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground">
+											Cuti / Izin
+										</p>
+										<p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-[#1d4ed8]">
+											{result.monthlyRecap.penalty.totalLeave} Hari
+										</p>
+										<p className="text-[10px] font-mono text-muted-foreground">
+											Disetujui
+										</p>
+									</div>
 								</div>
 							</div>
 

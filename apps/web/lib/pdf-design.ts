@@ -160,8 +160,8 @@ export const TABLE_STYLES = {
 
 // Compute penalty breakdown for an employee recap.
 export function computePenalty(emp: {
-	totalLateMinutesSum: number;
-	totalEarlyOutMinutesSum: number;
+	totalLateMinutesSum?: number;
+	totalEarlyOutMinutesSum?: number;
 	totalAbsent: number;
 	totalLeave: number;
 	days: {
@@ -170,10 +170,16 @@ export function computePenalty(emp: {
 		status: string;
 		clockIn: string | null;
 		clockOut: string | null;
+		lateMinutes?: number;
+		earlyOutMinutes?: number;
 	}[];
 }) {
-	const totalLateMins = emp.totalLateMinutesSum || 0;
-	const totalEarlyMins = emp.totalEarlyOutMinutesSum || 0;
+	const totalLateMins =
+		emp.totalLateMinutesSum ??
+		emp.days.reduce((sum, d) => sum + (d.lateMinutes || 0), 0);
+	const totalEarlyMins =
+		emp.totalEarlyOutMinutesSum ??
+		emp.days.reduce((sum, d) => sum + (d.earlyOutMinutes || 0), 0);
 	const totalMins = totalLateMins + totalEarlyMins;
 	const penaltyMins = Math.floor(totalMins / 420);
 	let missed = 0;
@@ -200,3 +206,5 @@ export function computePenalty(emp: {
 		total,
 	};
 }
+
+export type PenaltyBreakdown = ReturnType<typeof computePenalty>;

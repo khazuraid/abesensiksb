@@ -33,6 +33,7 @@ import ExcelJS from "exceljs";
 
 const { Workbook } = ExcelJS;
 
+import { computePenalty } from "../pdf-design";
 import { ApiError, parseDeviceTimestamp, type SessionUser } from "./api";
 import { createToken } from "./auth";
 import {
@@ -1459,6 +1460,8 @@ export function buildPublicSelfCheckPayload(input: {
 		totalLate: number;
 		totalAbsent: number;
 		totalLeave: number;
+		totalLateMinutesSum?: number;
+		totalEarlyOutMinutesSum?: number;
 		days: Array<{
 			date: string;
 			isWorkDay: boolean;
@@ -1472,6 +1475,14 @@ export function buildPublicSelfCheckPayload(input: {
 		}>;
 	};
 }) {
+	const recapDays = input.monthlyRecap?.days ?? [];
+	const penalty = computePenalty({
+		totalLateMinutesSum: input.monthlyRecap?.totalLateMinutesSum,
+		totalEarlyOutMinutesSum: input.monthlyRecap?.totalEarlyOutMinutesSum,
+		totalAbsent: input.monthlyRecap?.totalAbsent ?? 0,
+		totalLeave: input.monthlyRecap?.totalLeave ?? 0,
+		days: recapDays,
+	});
 	// Privacy contract: strictly omit Jaspel figures, employeeCode/NIP, and photoUrl
 	return {
 		institutionName: input.institutionName,
@@ -1510,7 +1521,8 @@ export function buildPublicSelfCheckPayload(input: {
 			totalLate: input.monthlyRecap?.totalLate ?? 0,
 			totalAbsent: input.monthlyRecap?.totalAbsent ?? 0,
 			totalLeave: input.monthlyRecap?.totalLeave ?? 0,
-			days: (input.monthlyRecap?.days ?? []).map((day) => ({
+			penalty,
+			days: recapDays.map((day) => ({
 				date: day.date,
 				isWorkDay: day.isWorkDay,
 				isHoliday: day.isHoliday,
@@ -2085,6 +2097,7 @@ export class ReportsService {
 				totalLate: e.totalLate,
 				totalAbsent: e.totalAbsent,
 				totalLeave: e.totalLeave,
+				penalty: computePenalty(e),
 			})),
 			meta: recap.meta,
 		};
