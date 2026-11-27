@@ -158,22 +158,30 @@ export const TABLE_STYLES = {
 	},
 };
 
+const jakartaDateFormatter = new Intl.DateTimeFormat("en-CA", {
+	timeZone: "Asia/Jakarta",
+});
+
 // Compute penalty breakdown for an employee recap.
-export function computePenalty(emp: {
-	totalLateMinutesSum?: number;
-	totalEarlyOutMinutesSum?: number;
-	totalAbsent: number;
-	totalLeave: number;
-	days: {
-		isWorkDay: boolean;
-		isHoliday: boolean;
-		status: string;
-		clockIn: string | null;
-		clockOut: string | null;
-		lateMinutes?: number;
-		earlyOutMinutes?: number;
-	}[];
-}) {
+export function computePenalty(
+	emp: {
+		totalLateMinutesSum?: number;
+		totalEarlyOutMinutesSum?: number;
+		totalAbsent: number;
+		totalLeave: number;
+		days: {
+			date?: string;
+			isWorkDay: boolean;
+			isHoliday: boolean;
+			status: string;
+			clockIn: string | null;
+			clockOut: string | null;
+			lateMinutes?: number;
+			earlyOutMinutes?: number;
+		}[];
+	},
+	todayDate: string = jakartaDateFormatter.format(new Date()),
+) {
 	const totalLateMins =
 		emp.totalLateMinutesSum ??
 		emp.days.reduce((sum, d) => sum + (d.lateMinutes || 0), 0);
@@ -184,7 +192,9 @@ export function computePenalty(emp: {
 	const penaltyMins = Math.floor(totalMins / 420);
 	let missed = 0;
 	emp.days.forEach((d) => {
+		const isFinalizedDay = !d.date || !todayDate || d.date < todayDate;
 		if (
+			isFinalizedDay &&
 			d.isWorkDay &&
 			!d.isHoliday &&
 			d.status !== "LEAVE" &&

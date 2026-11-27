@@ -970,6 +970,7 @@ export class AttendanceLogsService {
 		requestedBy: number,
 		newTimestamp: Date,
 		reason: string,
+		overrideType?: "IN" | "OUT",
 	) {
 		return this.db.transaction(async (tx) => {
 			const [log] = await tx
@@ -989,19 +990,21 @@ export class AttendanceLogsService {
 			if (!log) throw new ApiError(404, "Attendance log not found");
 			await assertJaspelPeriodMutable(tx, log.timestamp);
 			await assertJaspelPeriodMutable(tx, newTimestamp);
+			const effectiveType = overrideType ?? log.type;
 			// Auto-apply: koreksi dari manajer langsung diterapkan, tidak menunggu review
 			const evaluation = this.shiftEngine
 				? await this.shiftEngine.evaluateAttendance({
 						employeeId: log.employeeId,
 						shiftIds: log.shiftIds,
 						timestamp: newTimestamp,
-						type: log.type,
+						type: effectiveType,
 					})
 				: ("PRESENT" as const);
 			await tx
 				.update(schema.attendanceLogs)
 				.set({
 					timestamp: newTimestamp,
+					type: effectiveType,
 					status: evaluation,
 					verified: true,
 				})
@@ -1203,10 +1206,14 @@ export class AttendanceLogsService {
 		});
 	}
 	async getStats() {
-		const today = new Date();
-		today.setHours(0, 0, 0, 0);
-		const tomorrow = new Date(today);
-		tomorrow.setDate(tomorrow.getDate() + 1);
+		const todayStr = timezoneDate(new Date());
+		const [ty = 2026, tm = 1, td = 1] = todayStr.split("-").map(Number);
+		const shiftDayStr = (offsetDays: number) =>
+			new Date(Date.UTC(ty, tm - 1, td + offsetDays))
+				.toISOString()
+				.slice(0, 10);
+		const todayStart = new Date(`${todayStr}T00:00:00.000+07:00`);
+		const todayEnd = new Date(`${todayStr}T23:59:59.999+07:00`);
 		const [totalEmployees] = await this.db
 			.select({ count: count() })
 			.from(schema.employees)
@@ -1220,19 +1227,17 @@ export class AttendanceLogsService {
 			.from(schema.attendanceLogs)
 			.where(
 				and(
-					gte(schema.attendanceLogs.timestamp, today),
-					lte(schema.attendanceLogs.timestamp, tomorrow),
+					gte(schema.attendanceLogs.timestamp, todayStart),
+					lte(schema.attendanceLogs.timestamp, todayEnd),
 				),
 			);
 		const devices = await this.db.select().from(schema.devices);
 		const weeklyTrend = [];
 		const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 		for (let i = 6; i >= 0; i--) {
-			const start = new Date();
-			start.setDate(start.getDate() - i);
-			start.setHours(0, 0, 0, 0);
-			const end = new Date(start);
-			end.setDate(end.getDate() + 1);
+			const dayStr = shiftDayStr(-i);
+			const start = new Date(`${dayStr}T00:00:00.000+07:00`);
+			const end = new Date(`${dayStr}T23:59:59.999+07:00`);
 			const rows = await this.db
 				.select({
 					employeeId: schema.attendanceLogs.employeeId,
@@ -1254,7 +1259,7 @@ export class AttendanceLogsService {
 			).size;
 			const totalEmp = totalEmployees?.count ?? 0;
 			weeklyTrend.push({
-				name: days[start.getDay()],
+				name: days[weekdayFromDateStr(dayStr)],
 				present: dayPresentEmployees,
 				late: dayLateEmployees,
 				absent: Math.max(0, totalEmp - dayPresentEmployees),
@@ -1687,13 +1692,16 @@ export function buildPublicSelfCheckPayload(input: {
 	};
 }) {
 	const recapDays = input.monthlyRecap?.days ?? [];
-	const penalty = computePenalty({
-		totalLateMinutesSum: input.monthlyRecap?.totalLateMinutesSum,
-		totalEarlyOutMinutesSum: input.monthlyRecap?.totalEarlyOutMinutesSum,
-		totalAbsent: input.monthlyRecap?.totalAbsent ?? 0,
-		totalLeave: input.monthlyRecap?.totalLeave ?? 0,
-		days: recapDays,
-	});
+	const penalty = computePenalty(
+		{
+			totalLateMinutesSum: input.monthlyRecap?.totalLateMinutesSum,
+			totalEarlyOutMinutesSum: input.monthlyRecap?.totalEarlyOutMinutesSum,
+			totalAbsent: input.monthlyRecap?.totalAbsent ?? 0,
+			totalLeave: input.monthlyRecap?.totalLeave ?? 0,
+			days: recapDays,
+		},
+		input.todayDate,
+	);
 	// Privacy contract: strictly omit Jaspel figures, employeeCode/NIP, and photoUrl
 	return {
 		institutionName: input.institutionName,
@@ -2001,6 +2009,119 @@ export function resolveShiftDayLogs<
 
 	return { inLog, outLog };
 }
+export function selectBestShiftForDay<
+	TLog extends { id: number; timestamp: Date; type?: string | null },
+	TShift extends ShiftWindowConfig,
+>(dayLogs: TLog[], candidateShifts: TShift[]) {
+	let shift: TShift | null = candidateShifts[0] ?? null;
+	let { inLog, outLog } = resolveShiftDayLogs(dayLogs, shift);
+	if (candidateShifts.length <= 1 || !dayLogs.length) {
+		return { shift, inLog, outLog };
+	}
+	const distance = (
+		matched: { inLog: TLog | undefined; outLog: TLog | undefined },
+		candidate: TShift,
+	) => {
+		let total = 0;
+		if (matched.inLog) {
+			total += Math.abs(
+				scanMinutes(matched.inLog.timestamp) - parseTime(candidate.startTime),
+			);
+		}
+		if (matched.outLog) {
+			total += Math.abs(
+				scanMinutes(matched.outLog.timestamp) - parseTime(candidate.endTime),
+			);
+		}
+		return total;
+	};
+	let bestScore = (inLog ? 1 : 0) + (outLog ? 1 : 0);
+	let bestDistance = shift ? distance({ inLog, outLog }, shift) : Infinity;
+	for (const candidate of candidateShifts.slice(1)) {
+		const matched = resolveShiftDayLogs(dayLogs, candidate);
+		const score = (matched.inLog ? 1 : 0) + (matched.outLog ? 1 : 0);
+		const dist = distance(matched, candidate);
+		if (
+			score > bestScore ||
+			(score === bestScore && score > 0 && dist < bestDistance)
+		) {
+			shift = candidate;
+			inLog = matched.inLog;
+			outLog = matched.outLog;
+			bestScore = score;
+			bestDistance = dist;
+		}
+	}
+	return { shift, inLog, outLog };
+}
+export function evaluateRecapDay(input: {
+	dateStr: string;
+	todayStr: string;
+	isWorkDay: boolean;
+	hasApprovedLeave: boolean;
+	inLog?: { timestamp: Date };
+	outLog?: { timestamp: Date };
+	shift: {
+		startTime: string;
+		endTime: string;
+		toleranceMinutes: number;
+		earlyOutTolerance: number;
+	} | null;
+}) {
+	const { inLog, outLog, shift } = input;
+	let status = "-";
+	let lateMinutes = 0;
+	let earlyOutMinutes = 0;
+	let isLate = false;
+	let isEarlyOut = false;
+	let presentInc = 0;
+	let absentInc = 0;
+	let leaveInc = 0;
+
+	if (!input.isWorkDay) {
+		status = "-";
+	} else if (inLog || outLog) {
+		if (inLog && shift) {
+			const scan = scanMinutes(inLog.timestamp);
+			const cutoff = parseTime(shift.startTime) + shift.toleranceMinutes;
+			if (scan > cutoff) {
+				isLate = true;
+				lateMinutes = scan - cutoff;
+			}
+		}
+		if (outLog && shift) {
+			const scan = scanMinutes(outLog.timestamp);
+			const limit = parseTime(shift.endTime) - shift.earlyOutTolerance;
+			if (scan < limit) {
+				isEarlyOut = true;
+				earlyOutMinutes = limit - scan;
+			}
+		}
+		if (isLate) status = "LATE";
+		else if (isEarlyOut) status = "EARLY_OUT";
+		else status = "PRESENT";
+		presentInc = 1;
+	} else if (input.dateStr <= input.todayStr && input.hasApprovedLeave) {
+		status = "LEAVE";
+		leaveInc = 1;
+	} else if (input.dateStr < input.todayStr) {
+		status = "ABSENT";
+		absentInc = 1;
+	} else {
+		status = input.dateStr === input.todayStr ? "IN_PROGRESS" : "-";
+	}
+
+	return {
+		status,
+		lateMinutes,
+		earlyOutMinutes,
+		isLate,
+		isEarlyOut,
+		presentInc,
+		absentInc,
+		leaveInc,
+	};
+}
 export class ReportsService {
 	constructor(private db: DbExecutor) {}
 	async getAvailablePeriods() {
@@ -2017,10 +2138,11 @@ export class ReportsService {
 	private async buildDailyRecap(
 		month: number,
 		year: number,
-		filter?: ListFilter & { employeeId?: number },
+		filter?: ListFilter & { employeeId?: number; all?: boolean },
 	) {
-		const daysInMonth = new Date(year, month, 0).getDate();
-		const pagination = filter ? normalizePageParams(filter) : undefined;
+		const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+		const pagination =
+			filter && !filter.all ? normalizePageParams(filter) : undefined;
 		const employeeWhere = and(
 			eq(schema.employees.isActive, true),
 			filter?.employeeId
@@ -2142,72 +2264,34 @@ export class ReportsService {
 					)
 					.sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
 
-				let shift = candidateShifts[0] ?? null;
-				let { inLog, outLog } = resolveShiftDayLogs(dayLogs, shift);
-				if (candidateShifts.length > 1 && dayLogs.length > 0) {
-					let bestScore = (inLog ? 1 : 0) + (outLog ? 1 : 0);
-					for (const candidate of candidateShifts.slice(1)) {
-						const matched = resolveShiftDayLogs(dayLogs, candidate);
-						const score = (matched.inLog ? 1 : 0) + (matched.outLog ? 1 : 0);
-						if (score > bestScore) {
-							shift = candidate;
-							inLog = matched.inLog;
-							outLog = matched.outLog;
-							bestScore = score;
-						}
-					}
-				}
+				const { shift, inLog, outLog } = selectBestShiftForDay(
+					dayLogs,
+					candidateShifts,
+				);
 				const isHoliday = holidays.has(dateStr),
 					isWorkDay = Boolean(shift) && !isHoliday;
-
-				let status: string,
-					lateMinutes = 0,
-					earlyOutMinutes = 0,
-					isLate = false,
-					isEarlyOut = false;
-
-				if (!isWorkDay) status = "-";
-				else if (inLog || outLog) {
-					if (inLog && shift) {
-						const scan = scanMinutes(inLog.timestamp);
-						const cutoff = parseTime(shift.startTime) + shift.toleranceMinutes;
-						if (scan > cutoff) {
-							isLate = true;
-							lateMinutes = scan - cutoff;
-						}
-					}
-					if (outLog && shift) {
-						const scan = scanMinutes(outLog.timestamp);
-						const end = parseTime(shift.endTime);
-						const limit = end - shift.earlyOutTolerance;
-						if (scan < limit) {
-							isEarlyOut = true;
-							earlyOutMinutes = end - scan;
-						}
-					}
-					if (isLate) status = "LATE";
-					else if (isEarlyOut) status = "EARLY_OUT";
-					else status = "PRESENT";
-
-					totalPresent++;
-					if (isLate) totalLate++;
-					if (isEarlyOut) totalEarlyOut++;
-				} else if (dateStr < todayStr) {
-					if (
-						leaves.some(
-							(leave) =>
-								leave.employeeId === employee.id &&
-								dateStr >= leave.startDate &&
-								dateStr <= leave.endDate,
-						)
-					) {
-						status = "LEAVE";
-						totalLeave++;
-					} else {
-						status = "ABSENT";
-						totalAbsent++;
-					}
-				} else status = dateStr === todayStr ? "IN_PROGRESS" : "-";
+				const hasApprovedLeave = leaves.some(
+					(leave) =>
+						leave.employeeId === employee.id &&
+						dateStr >= leave.startDate &&
+						dateStr <= leave.endDate,
+				);
+				const evaluated = evaluateRecapDay({
+					dateStr,
+					todayStr,
+					isWorkDay,
+					hasApprovedLeave,
+					inLog,
+					outLog,
+					shift,
+				});
+				const { status, lateMinutes, earlyOutMinutes, isLate, isEarlyOut } =
+					evaluated;
+				totalPresent += evaluated.presentInc;
+				if (isLate) totalLate++;
+				if (isEarlyOut) totalEarlyOut++;
+				totalAbsent += evaluated.absentInc;
+				totalLeave += evaluated.leaveInc;
 				totalLateMinutesSum += lateMinutes;
 				totalEarlyOutMinutesSum += earlyOutMinutes;
 				days.push({
@@ -2301,20 +2385,46 @@ export class ReportsService {
 		year: number,
 		filter: ListFilter = {},
 	) {
-		const recap = await this.getDailyRecap(month, year, filter);
+		const pagination = normalizePageParams(filter);
+		const todayStr = timezoneDate(new Date());
+		const allRecaps = await this.buildDailyRecap(month, year, {
+			search: filter.search,
+			all: true,
+		});
+		const allRows = allRecaps.map((e) => ({
+			id: e.id,
+			name: e.name,
+			employeeCode: e.employeeCode,
+			department: e.department,
+			totalPresent: e.totalPresent,
+			totalLate: e.totalLate,
+			totalAbsent: e.totalAbsent,
+			totalLeave: e.totalLeave,
+			penalty: computePenalty(e, todayStr),
+		}));
+		const totals = allRows.reduce(
+			(acc, row) => ({
+				totalPresent: acc.totalPresent + row.totalPresent,
+				totalLate: acc.totalLate + row.totalLate,
+				totalAbsent: acc.totalAbsent + row.totalAbsent,
+				totalLeave: acc.totalLeave + row.totalLeave,
+				totalPenalty: acc.totalPenalty + row.penalty.total,
+			}),
+			{
+				totalPresent: 0,
+				totalLate: 0,
+				totalAbsent: 0,
+				totalLeave: 0,
+				totalPenalty: 0,
+			},
+		);
 		return {
-			data: recap.data.map((e) => ({
-				id: e.id,
-				name: e.name,
-				employeeCode: e.employeeCode,
-				department: e.department,
-				totalPresent: e.totalPresent,
-				totalLate: e.totalLate,
-				totalAbsent: e.totalAbsent,
-				totalLeave: e.totalLeave,
-				penalty: computePenalty(e),
-			})),
-			meta: recap.meta,
+			data: allRows.slice(
+				pagination.offset,
+				pagination.offset + pagination.limit,
+			),
+			totals,
+			meta: createPageMeta(allRows.length, pagination),
 		};
 	}
 	async searchPublicEmployees(query = "") {
@@ -2409,17 +2519,24 @@ export class ReportsService {
 		const todayEntry =
 			currentMonthRecap?.days.find((d) => d.date === todayStr) ?? null;
 
-		const activeShiftIds = new Set<number>([
-			...(employee.shiftIds ?? []),
-			...assignments
-				.filter(
-					(a) =>
-						a.startDate <= todayStr && (!a.endDate || a.endDate >= todayStr),
-				)
-				.map((a) => a.shiftId),
-		]);
+		const datedTodayShiftIds = assignments
+			.filter(
+				(a) => a.startDate <= todayStr && (!a.endDate || a.endDate >= todayStr),
+			)
+			.map((a) => a.shiftId);
+		const activeShiftIds = new Set<number>(
+			datedTodayShiftIds.length
+				? datedTodayShiftIds
+				: (employee.shiftIds ?? []),
+		);
 		const employeeShifts = allShifts
-			.filter((s) => activeShiftIds.has(s.id))
+			.filter(
+				(s) =>
+					activeShiftIds.has(s.id) &&
+					s.isActive &&
+					(!s.effectiveFrom || todayStr >= s.effectiveFrom) &&
+					(!s.effectiveTo || todayStr <= s.effectiveTo),
+			)
 			.map((s) => ({
 				id: s.id,
 				name: s.name,
@@ -2480,7 +2597,7 @@ export class ReportsService {
 		titleCell.fill = {
 			type: "pattern",
 			pattern: "solid",
-			bgColor: { argb: C.primary },
+			fgColor: { argb: C.primary },
 		};
 		titleCell.alignment = { vertical: "middle", horizontal: "left", indent: 1 };
 		sheet.getRow(1).height = 30;
@@ -2506,7 +2623,7 @@ export class ReportsService {
 		subCell.fill = {
 			type: "pattern",
 			pattern: "solid",
-			bgColor: { argb: C.primaryDark },
+			fgColor: { argb: C.primaryDark },
 		};
 		subCell.alignment = { vertical: "middle", horizontal: "left", indent: 1 };
 		sheet.getRow(2).height = 20;
@@ -2574,7 +2691,7 @@ export class ReportsService {
 			cell.fill = {
 				type: "pattern",
 				pattern: "solid",
-				bgColor: { argb: C.lightBg },
+				fgColor: { argb: C.lightBg },
 			};
 			cell.border = {
 				top: { style: "thick", color: { argb: card.color } },
@@ -2602,7 +2719,7 @@ export class ReportsService {
 			cell.fill = {
 				type: "pattern",
 				pattern: "solid",
-				bgColor: { argb: C.lightBg },
+				fgColor: { argb: C.lightBg },
 			};
 			cell.border = {
 				left: { style: "thin", color: { argb: C.border } },
@@ -2639,7 +2756,7 @@ export class ReportsService {
 			cell.fill = {
 				type: "pattern",
 				pattern: "solid",
-				bgColor: { argb: C.primary },
+				fgColor: { argb: C.primary },
 			};
 			cell.alignment = {
 				vertical: "middle",
@@ -2684,7 +2801,7 @@ export class ReportsService {
 				cell.fill = {
 					type: "pattern",
 					pattern: "solid",
-					bgColor: { argb: row % 2 === 0 ? C.lightBg : C.white },
+					fgColor: { argb: row % 2 === 0 ? C.lightBg : C.white },
 				};
 				cell.alignment = {
 					vertical: "middle",
@@ -2748,7 +2865,7 @@ export class ReportsService {
 			cell.fill = {
 				type: "pattern",
 				pattern: "solid",
-				bgColor: { argb: C.primary },
+				fgColor: { argb: C.primary },
 			};
 			cell.alignment = {
 				vertical: "middle",
@@ -2767,29 +2884,25 @@ export class ReportsService {
 		row++;
 
 		// --- Penalty data rows ---
+		const todayStr = timezoneDate(new Date());
 		let grandMins = 0,
+			grandPenaltyMins = 0,
 			grandPunch = 0,
 			grandAbsent = 0,
 			grandLeave = 0,
 			grandTotal = 0;
 		for (const e of recaps) {
-			const totalLateMins = e.totalLateMinutesSum || 0;
-			const totalEarlyMins = e.totalEarlyOutMinutesSum || 0;
-			const totalMins = totalLateMins + totalEarlyMins;
-			const penaltyMins = Math.floor(totalMins / 420);
-			let missed = 0;
-			e.days.forEach((d) => {
-				if (
-					d.isWorkDay &&
-					!d.isHoliday &&
-					d.status !== "LEAVE" &&
-					Boolean(d.clockIn) !== Boolean(d.clockOut)
-				)
-					missed++;
-			});
-			const penaltyPunch = Math.floor(missed / 2);
-			const total = penaltyMins + penaltyPunch + e.totalAbsent + e.totalLeave;
+			const {
+				totalLateMins,
+				totalEarlyMins,
+				totalMins,
+				penaltyMins,
+				missed,
+				penaltyPunch,
+				total,
+			} = computePenalty(e, todayStr);
 			grandMins += totalMins;
+			grandPenaltyMins += penaltyMins;
 			grandPunch += penaltyPunch;
 			grandAbsent += e.totalAbsent;
 			grandLeave += e.totalLeave;
@@ -2815,7 +2928,7 @@ export class ReportsService {
 				cell.fill = {
 					type: "pattern",
 					pattern: "solid",
-					bgColor: {
+					fgColor: {
 						argb: i === 6 ? C.lightBg : row % 2 === 0 ? C.lightBg : C.white,
 					},
 				};
@@ -2838,8 +2951,8 @@ export class ReportsService {
 		// --- Grand total row ---
 		const grandValues = [
 			"TOTAL KESELURUHAN",
-			"",
 			`${grandMins} mnt`,
+			`${grandPenaltyMins}`,
 			`${grandPunch}`,
 			`${grandAbsent}`,
 			`${grandLeave}`,
@@ -2852,7 +2965,7 @@ export class ReportsService {
 			cell.fill = {
 				type: "pattern",
 				pattern: "solid",
-				bgColor: { argb: C.primary },
+				fgColor: { argb: C.primary },
 			};
 			cell.alignment = {
 				vertical: "middle",
@@ -2907,8 +3020,21 @@ export class ReportsService {
 			bottom: { style: "thin" as const, color: { argb: color } },
 		});
 
+		if (!recaps.length) {
+			const emptySheet = workbook.addWorksheet("Rekap Kosong");
+			emptySheet.getCell("A1").value =
+				`Tidak ada data pegawai aktif untuk periode ${monthNames[month - 1]} ${year}.`;
+			return workbook;
+		}
+
 		for (const employee of recaps) {
-			const safeTitle = `${employee.name.slice(0, 20).replace(/[*?:/\\[\]]/g, "")} (${employee.id})`;
+			const baseName =
+				employee.name
+					.replace(/[*?:/\\[\]]/g, "")
+					.replace(/^'+|'+$/g, "")
+					.trim()
+					.slice(0, 20) || "Pegawai";
+			const safeTitle = `${baseName} (${employee.id})`;
 			const sheet = workbook.addWorksheet(safeTitle);
 			// 6 columns: Tanggal, Hari, Masuk, Pulang, Status, Telat, Pulang Cepat -> 7
 			sheet.columns = [
@@ -2929,7 +3055,7 @@ export class ReportsService {
 			title.fill = {
 				type: "pattern",
 				pattern: "solid",
-				bgColor: { argb: C.primary },
+				fgColor: { argb: C.primary },
 			};
 			title.alignment = { vertical: "middle", horizontal: "left", indent: 1 };
 			sheet.getRow(1).height = 30;
@@ -2941,7 +3067,7 @@ export class ReportsService {
 			sub.fill = {
 				type: "pattern",
 				pattern: "solid",
-				bgColor: { argb: C.primaryDark },
+				fgColor: { argb: C.primaryDark },
 			};
 			sub.alignment = { vertical: "middle", horizontal: "left", indent: 1 };
 			sheet.getRow(2).height = 20;
@@ -2949,23 +3075,13 @@ export class ReportsService {
 			sheet.getRow(3).height = 8;
 
 			// --- Stat cards row 4-5 ---
-			const totalLateMins = employee.totalLateMinutesSum || 0;
-			const totalEarlyMins = employee.totalEarlyOutMinutesSum || 0;
-			const totalMins = totalLateMins + totalEarlyMins;
-			const penaltyMins = Math.floor(totalMins / 420);
-			let missed = 0;
-			employee.days.forEach((d) => {
-				if (
-					d.isWorkDay &&
-					!d.isHoliday &&
-					d.status !== "LEAVE" &&
-					Boolean(d.clockIn) !== Boolean(d.clockOut)
-				)
-					missed++;
-			});
-			const penaltyPunch = Math.floor(missed / 2);
-			const grandTotal =
-				penaltyMins + penaltyPunch + employee.totalAbsent + employee.totalLeave;
+			const {
+				totalMins,
+				penaltyMins,
+				missed,
+				penaltyPunch,
+				total: grandTotal,
+			} = computePenalty(employee, timezoneDate(new Date()));
 
 			const cards = [
 				{
@@ -2992,7 +3108,7 @@ export class ReportsService {
 				cell.fill = {
 					type: "pattern",
 					pattern: "solid",
-					bgColor: { argb: C.lightBg },
+					fgColor: { argb: C.lightBg },
 				};
 				cell.border = {
 					top: { style: "thick", color: { argb: card.c } },
@@ -3015,7 +3131,7 @@ export class ReportsService {
 				cell.fill = {
 					type: "pattern",
 					pattern: "solid",
-					bgColor: { argb: C.lightBg },
+					fgColor: { argb: C.lightBg },
 				};
 				cell.border = {
 					left: { style: "thin", color: { argb: C.border } },
@@ -3044,7 +3160,7 @@ export class ReportsService {
 				cell.fill = {
 					type: "pattern",
 					pattern: "solid",
-					bgColor: { argb: C.primary },
+					fgColor: { argb: C.primary },
 				};
 				cell.alignment = {
 					vertical: "middle",
@@ -3086,7 +3202,7 @@ export class ReportsService {
 				];
 				const values = [
 					day.date,
-					dayNames[new Date(`${day.date}T00:00:00`).getDay()],
+					dayNames[weekdayFromDateStr(day.date)],
 					day.clockIn ?? "-",
 					day.clockOut ?? "-",
 					statusLabel,
@@ -3100,7 +3216,7 @@ export class ReportsService {
 					cell.fill = {
 						type: "pattern",
 						pattern: "solid",
-						bgColor: { argb: row % 2 === 0 ? C.white : C.lightBg },
+						fgColor: { argb: row % 2 === 0 ? C.white : C.lightBg },
 					};
 					cell.alignment = {
 						vertical: "middle",
@@ -3121,7 +3237,9 @@ export class ReportsService {
 								? C.amber
 								: day.status === "LEAVE"
 									? C.primary
-									: C.green;
+									: day.status === "PRESENT"
+										? C.green
+										: C.gray;
 				statusCell.font = { size: 9, bold: true, color: { argb: statusColor } };
 				sheet.getRow(row).height = 16;
 				row++;
@@ -3170,7 +3288,7 @@ export class ReportsService {
 				cell.fill = {
 					type: "pattern",
 					pattern: "solid",
-					bgColor: { argb: C.primary },
+					fgColor: { argb: C.primary },
 				};
 				cell.alignment = {
 					vertical: "middle",
@@ -3209,7 +3327,7 @@ export class ReportsService {
 					cell.fill = {
 						type: "pattern",
 						pattern: "solid",
-						bgColor: { argb: row % 2 === 0 ? C.white : C.lightBg },
+						fgColor: { argb: row % 2 === 0 ? C.white : C.lightBg },
 					};
 					cell.alignment = {
 						vertical: "middle",
@@ -3239,7 +3357,7 @@ export class ReportsService {
 				cell.fill = {
 					type: "pattern",
 					pattern: "solid",
-					bgColor: { argb: C.primary },
+					fgColor: { argb: C.primary },
 				};
 				cell.alignment = {
 					vertical: "middle",
@@ -3793,7 +3911,7 @@ export class JaspelService {
 			cell.fill = {
 				type: "pattern",
 				pattern: "solid",
-				bgColor: { argb: C.primary },
+				fgColor: { argb: C.primary },
 			};
 			cell.alignment = {
 				vertical: "middle",
@@ -3830,7 +3948,7 @@ export class JaspelService {
 			cell.fill = {
 				type: "pattern",
 				pattern: "solid",
-				bgColor: { argb: C.primary },
+				fgColor: { argb: C.primary },
 			};
 			cell.alignment = {
 				vertical: "middle",
@@ -3847,7 +3965,7 @@ export class JaspelService {
 					cell.fill = {
 						type: "pattern",
 						pattern: "solid",
-						bgColor: { argb: C.primary },
+						fgColor: { argb: C.primary },
 					};
 					cell.border = thin(C.border);
 				}
@@ -3901,7 +4019,7 @@ export class JaspelService {
 					cell.fill = {
 						type: "pattern",
 						pattern: "solid",
-						bgColor: { argb: C.lightBg },
+						fgColor: { argb: C.lightBg },
 					};
 				}
 			}
@@ -3919,7 +4037,7 @@ export class JaspelService {
 			cell.fill = {
 				type: "pattern",
 				pattern: "solid",
-				bgColor: { argb: C.primary },
+				fgColor: { argb: C.primary },
 			};
 			cell.alignment = { vertical: "middle", horizontal: "center" };
 			cell.border = thin(C.border);
@@ -3932,7 +4050,7 @@ export class JaspelService {
 			cell.fill = {
 				type: "pattern",
 				pattern: "solid",
-				bgColor: { argb: C.primary },
+				fgColor: { argb: C.primary },
 			};
 			cell.alignment = { vertical: "middle", horizontal: "right" };
 			cell.border = thin(C.border);
@@ -3999,7 +4117,7 @@ export class ShiftEngineService {
 					.select()
 					.from(schema.shifts)
 					.where(eq(schema.shifts.isActive, true));
-		const shift = shifts
+		const candidates = shifts
 			.filter(
 				(s) =>
 					s.workDays.includes(weekday) &&
@@ -4010,7 +4128,12 @@ export class ShiftEngineService {
 				(a, b) =>
 					(b.effectiveFrom ?? "").localeCompare(a.effectiveFrom ?? "") ||
 					a.id - b.id,
-			)[0];
+			);
+		const shift =
+			selectBestShiftForDay(
+				[{ id: 0, timestamp: input.timestamp, type: input.type }],
+				candidates,
+			).shift ?? candidates[0];
 		if (!shift) return "PRESENT" as const;
 		const scan = scanMinutes(input.timestamp);
 		if (input.type === "IN") {

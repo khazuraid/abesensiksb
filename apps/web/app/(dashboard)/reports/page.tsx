@@ -52,6 +52,9 @@ interface DailyReportDay {
 	date: string;
 	isWorkDay: boolean;
 	isHoliday: boolean;
+	shiftName?: string | null;
+	shiftStart?: string | null;
+	shiftEnd?: string | null;
 	status: string;
 	clockIn: string | null;
 	clockOut: string | null;
@@ -71,6 +74,13 @@ interface DailyReportEmployee {
 
 export default function ReportsPage() {
 	const today = new Date();
+	const todayWib = React.useMemo(
+		() =>
+			new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Jakarta" }).format(
+				new Date(),
+			),
+		[],
+	);
 	const [month, setMonth] = React.useState(today.getMonth() + 1);
 	const [year, setYear] = React.useState(today.getFullYear());
 	const [search, setSearch] = React.useState("");
@@ -84,6 +94,13 @@ export default function ReportsPage() {
 
 	const { data: response, isLoading } = useQuery<{
 		data: MonthlyReport[];
+		totals?: {
+			totalPresent: number;
+			totalLate: number;
+			totalAbsent: number;
+			totalLeave: number;
+			totalPenalty: number;
+		};
 		meta: PageMeta;
 	}>({
 		queryKey: ["reports", month, year, page, search],
@@ -144,6 +161,19 @@ export default function ReportsPage() {
 		}
 		setIsExporting("pdf");
 		try {
+			const allRows: MonthlyReport[] = [];
+			let exportPage = 1;
+			let totalPages = 1;
+			do {
+				const res = await api.get(
+					`/reports/summary?month=${month}&year=${year}&page=${exportPage}&limit=100&search=${encodeURIComponent(search)}`,
+				);
+				const pageRows: MonthlyReport[] = res.data?.data || [];
+				allRows.push(...pageRows);
+				totalPages = res.data?.meta?.totalPages || 1;
+				exportPage++;
+			} while (exportPage <= totalPages);
+
 			const { jsPDF } = await import("jspdf");
 			await import("jspdf-autotable");
 			const { drawHeader, drawFooter, TABLE_STYLES } = await import(
@@ -164,7 +194,7 @@ export default function ReportsPage() {
 				pageWidth,
 			);
 
-			const tableData = reportData.map((row, index) => [
+			const tableData = allRows.map((row, index) => [
 				index + 1,
 				row.name,
 				row.employeeCode,
@@ -204,11 +234,9 @@ export default function ReportsPage() {
 					7: { cellWidth: 40, halign: "center" },
 					8: { cellWidth: 50, halign: "center" },
 				},
-				didDrawPage: () => {
-					drawFooter(doc, pageWidth, pageHeight);
-				},
 			});
 
+			drawFooter(doc, pageWidth, pageHeight);
 			doc.save(`Laporan-Performa-${month}-${year}.pdf`);
 			toast.success("Berkas PDF berhasil diunduh");
 		} catch {
@@ -218,22 +246,18 @@ export default function ReportsPage() {
 		}
 	};
 
-	const totalPresentSum = React.useMemo(
-		() => reportData.reduce((acc, r) => acc + (r.totalPresent || 0), 0),
-		[reportData],
-	);
-	const totalLateSum = React.useMemo(
-		() => reportData.reduce((acc, r) => acc + (r.totalLate || 0), 0),
-		[reportData],
-	);
-	const totalAbsentSum = React.useMemo(
-		() => reportData.reduce((acc, r) => acc + (r.totalAbsent || 0), 0),
-		[reportData],
-	);
-	const totalPenaltySum = React.useMemo(
-		() => reportData.reduce((acc, r) => acc + (r.penalty?.total || 0), 0),
-		[reportData],
-	);
+	const totalPresentSum =
+		response?.totals?.totalPresent ??
+		reportData.reduce((acc, r) => acc + (r.totalPresent || 0), 0);
+	const totalLateSum =
+		response?.totals?.totalLate ??
+		reportData.reduce((acc, r) => acc + (r.totalLate || 0), 0);
+	const totalAbsentSum =
+		response?.totals?.totalAbsent ??
+		reportData.reduce((acc, r) => acc + (r.totalAbsent || 0), 0);
+	const totalPenaltySum =
+		response?.totals?.totalPenalty ??
+		reportData.reduce((acc, r) => acc + (r.penalty?.total || 0), 0);
 	const detailPenalty = React.useMemo(
 		() =>
 			selectedEmployeeDetail ? computePenalty(selectedEmployeeDetail) : null,
@@ -302,7 +326,7 @@ export default function ReportsPage() {
 					title="Total Potongan"
 					value={`${totalPenaltySum} Hari`}
 					icon={<Calculator className="h-4 w-4 text-rose-600" />}
-					description="Akumulasi potongan halaman ini"
+					description="Akumulasi potongan periode ini"
 				/>
 			</div>
 
@@ -470,8 +494,12 @@ export default function ReportsPage() {
 				<Modal
 					open={Boolean(selectedEmployee)}
 					onOpenChange={() => setSelectedEmployee(null)}
-					title="Rincian Kehadiran Pegawai"
-					description="Rincian hari kerja, jam log, dan kalkulasi keterlambatan per tanggal."
+					title={
+						selectedEmployeeDetail
+							? `Rincian Kehadiran — ${selectedEmployeeDetail.name}`
+							: "Rincian Kehadiran Pegawai"
+					}
+					description="Rincian hari kerja, jam log, keterlambatan, dan pulang cepat per tanggal."
 					maxWidth="4xl"
 				>
 					{isLoadingDaily ? (
@@ -583,65 +611,144 @@ export default function ReportsPage() {
 									<TableHeader className="sticky top-0 bg-muted z-10">
 										<TableRow>
 											<TableHead>Tanggal</TableHead>
+											<TableHead>Shift</TableHead>
 											<TableHead className="text-center">Jam Masuk</TableHead>
 											<TableHead className="text-center">Jam Pulang</TableHead>
 											<TableHead className="text-center">Telat</TableHead>
+											<TableHead className="text-center">
+												Pulang Cepat
+											</TableHead>
 											<TableHead className="text-center">Status</TableHead>
 										</TableRow>
 									</TableHeader>
 									<TableBody>
-										{selectedEmployeeDetail.days.map((d) => (
-											<TableRow key={d.date} className="hover:bg-muted/20">
-												<TableCell className="font-mono text-xs">
-													{d.date}
-												</TableCell>
-												<TableCell className="text-center font-mono text-xs font-semibold">
-													{d.clockIn || "—"}
-												</TableCell>
-												<TableCell className="text-center font-mono text-xs font-semibold">
-													{d.clockOut || "—"}
-												</TableCell>
-												<TableCell className="text-center font-mono text-xs">
-													{d.lateMinutes > 0 ? (
-														<span className="text-amber-600 font-bold">
-															{d.lateMinutes}m
-														</span>
-													) : (
-														"—"
-													)}
-												</TableCell>
-												<TableCell className="text-center">
-													{d.isHoliday ? (
-														<span className="border border-purple-200 bg-purple-50 text-purple-700 font-mono text-[10px] px-1.5 py-0.5">
-															LIBUR
-														</span>
-													) : !d.isWorkDay ? (
-														<span className="border border-border bg-muted text-muted-foreground font-mono text-[10px] px-1.5 py-0.5">
-															OFF
-														</span>
-													) : d.status === "PRESENT" ? (
-														<Badge variant="success" className="text-[10px]">
-															HADIR
-														</Badge>
-													) : d.status === "LATE" ? (
-														<Badge variant="warning" className="text-[10px]">
-															TELAT
-														</Badge>
-													) : d.status === "ABSENT" ? (
-														<Badge
-															variant="destructive"
-															className="text-[10px]"
-														>
-															ALPA
-														</Badge>
-													) : (
-														<Badge variant="info" className="text-[10px]">
-															{d.status}
-														</Badge>
-													)}
-												</TableCell>
-											</TableRow>
-										))}
+										{selectedEmployeeDetail.days.map((d) => {
+											const isMissedPunch =
+												d.date < todayWib &&
+												d.isWorkDay &&
+												!d.isHoliday &&
+												d.status !== "LEAVE" &&
+												Boolean(d.clockIn) !== Boolean(d.clockOut);
+											return (
+												<TableRow
+													key={d.date}
+													className={
+														isMissedPunch
+															? "bg-rose-50/50 hover:bg-rose-50/80"
+															: "hover:bg-muted/20"
+													}
+												>
+													<TableCell className="font-mono text-xs">
+														{d.date}
+													</TableCell>
+													<TableCell className="text-xs">
+														{d.shiftName ? (
+															<div>
+																<span className="font-medium text-foreground">
+																	{d.shiftName}
+																</span>
+																{d.shiftStart && d.shiftEnd && (
+																	<span className="block font-mono text-[10px] text-muted-foreground">
+																		{d.shiftStart.slice(0, 5)}–
+																		{d.shiftEnd.slice(0, 5)}
+																	</span>
+																)}
+															</div>
+														) : (
+															<span className="font-mono text-muted-foreground">
+																—
+															</span>
+														)}
+													</TableCell>
+													<TableCell className="text-center font-mono text-xs font-semibold">
+														{d.clockIn || (
+															<span
+																className={
+																	isMissedPunch
+																		? "text-rose-600"
+																		: "text-muted-foreground font-normal"
+																}
+															>
+																{isMissedPunch ? "Lupa" : "—"}
+															</span>
+														)}
+													</TableCell>
+													<TableCell className="text-center font-mono text-xs font-semibold">
+														{d.clockOut || (
+															<span
+																className={
+																	isMissedPunch
+																		? "text-rose-600"
+																		: "text-muted-foreground font-normal"
+																}
+															>
+																{isMissedPunch ? "Lupa" : "—"}
+															</span>
+														)}
+													</TableCell>
+													<TableCell className="text-center font-mono text-xs">
+														{d.lateMinutes > 0 ? (
+															<span className="text-amber-600 font-bold">
+																{d.lateMinutes}m
+															</span>
+														) : (
+															"—"
+														)}
+													</TableCell>
+													<TableCell className="text-center font-mono text-xs">
+														{d.earlyOutMinutes > 0 ? (
+															<span className="text-amber-600 font-bold">
+																{d.earlyOutMinutes}m
+															</span>
+														) : (
+															"—"
+														)}
+													</TableCell>
+													<TableCell className="text-center">
+														{d.isHoliday ? (
+															<span className="border border-purple-200 bg-purple-50 text-purple-700 font-mono text-[10px] px-1.5 py-0.5">
+																LIBUR
+															</span>
+														) : !d.isWorkDay ? (
+															<span className="border border-border bg-muted text-muted-foreground font-mono text-[10px] px-1.5 py-0.5">
+																OFF
+															</span>
+														) : d.status === "PRESENT" ? (
+															<Badge variant="success" className="text-[10px]">
+																HADIR
+															</Badge>
+														) : d.status === "LATE" ? (
+															<Badge variant="warning" className="text-[10px]">
+																TELAT
+															</Badge>
+														) : d.status === "EARLY_OUT" ? (
+															<Badge variant="warning" className="text-[10px]">
+																PULANG CEPAT
+															</Badge>
+														) : d.status === "ABSENT" ? (
+															<Badge
+																variant="destructive"
+																className="text-[10px]"
+															>
+																ALPA
+															</Badge>
+														) : d.status === "LEAVE" ? (
+															<Badge variant="info" className="text-[10px]">
+																CUTI/IZIN
+															</Badge>
+														) : d.status === "IN_PROGRESS" ? (
+															<Badge variant="default" className="text-[10px]">
+																PROSES
+															</Badge>
+														) : (
+															<span className="font-mono text-[10px] text-muted-foreground">
+																TERJADWAL
+															</span>
+														)}
+													</TableCell>
+												</TableRow>
+											);
+										})}
 									</TableBody>
 								</Table>
 							</div>

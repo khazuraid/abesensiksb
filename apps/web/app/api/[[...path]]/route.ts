@@ -96,6 +96,7 @@ const correctionSchema = z.object({
 	attendanceLogId: z.number().int().positive(),
 	timestamp: z.string(),
 	reason: z.string().min(5).max(2000),
+	type: z.enum(["IN", "OUT"]).optional(),
 });
 const reviewSchema = z.object({
 	note: z.string().max(2000).optional(),
@@ -528,6 +529,7 @@ export async function POST(request: NextRequest) {
 								user.userId,
 								dateValue(data.timestamp, "timestamp"),
 								data.reason,
+								data.type,
 							),
 					);
 				}

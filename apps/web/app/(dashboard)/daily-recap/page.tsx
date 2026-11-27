@@ -127,6 +127,19 @@ export default function DailyRecapPage() {
 		}
 		try {
 			setIsExporting("pdf");
+			const allEmployees: EmployeeRecap[] = [];
+			let exportPage = 1;
+			let totalPages = 1;
+			do {
+				const res = await api.get(
+					`/reports/daily-recap?month=${month}&year=${year}&page=${exportPage}&limit=100&search=${encodeURIComponent(search)}`,
+				);
+				const pageRows: EmployeeRecap[] = res.data?.data || [];
+				allEmployees.push(...pageRows);
+				totalPages = res.data?.meta?.totalPages || 1;
+				exportPage++;
+			} while (exportPage <= totalPages);
+
 			const { jsPDF } = await import("jspdf");
 			await import("jspdf-autotable");
 			const { drawHeader, drawFooter, TABLE_STYLES } = await import(
@@ -153,7 +166,7 @@ export default function DailyRecapPage() {
 				head: [
 					["No", "Nama Pegawai", "NIP", "Shift", "Hadir", "Telat", "Alpa"],
 				],
-				body: data.map((emp, index) => [
+				body: allEmployees.map((emp, index) => [
 					index + 1,
 					emp.name,
 					emp.employeeCode,
@@ -171,11 +184,9 @@ export default function DailyRecapPage() {
 					5: { cellWidth: 50, halign: "center" },
 					6: { cellWidth: 50, halign: "center" },
 				},
-				didDrawPage: () => {
-					drawFooter(doc, pageWidth, pageHeight);
-				},
 			});
 
+			drawFooter(doc, pageWidth, pageHeight);
 			doc.save(`Rekap_Presensi_${month}_${year}.pdf`);
 			toast.success("Berhasil mengunduh rekap PDF");
 		} catch {
@@ -208,12 +219,13 @@ export default function DailyRecapPage() {
 
 			if (inChanged) {
 				if (inValue) {
-					const timestamp = `${day.date}T${inValue}:00`;
+					const timestamp = `${day.date}T${inValue}:00+07:00`;
 					if (day.inLogId) {
 						await api.post("/attendance-corrections", {
 							attendanceLogId: day.inLogId,
 							timestamp,
 							reason,
+							type: "IN",
 						});
 					} else {
 						await api.post("/attendance-logs", {
@@ -229,12 +241,13 @@ export default function DailyRecapPage() {
 
 			if (outChanged) {
 				if (outValue) {
-					const timestamp = `${day.date}T${outValue}:00`;
+					const timestamp = `${day.date}T${outValue}:00+07:00`;
 					if (day.outLogId) {
 						await api.post("/attendance-corrections", {
 							attendanceLogId: day.outLogId,
 							timestamp,
 							reason,
+							type: "OUT",
 						});
 					} else {
 						await api.post("/attendance-logs", {
@@ -250,6 +263,8 @@ export default function DailyRecapPage() {
 		},
 		onSuccess: () => {
 			queryClient.invalidateQueries({ queryKey: ["daily-recap", month, year] });
+			queryClient.invalidateQueries({ queryKey: ["reports"] });
+			queryClient.invalidateQueries({ queryKey: ["daily-recap-detail"] });
 			setEditingTarget(null);
 			toast.success("Catatan presensi berhasil diperbarui");
 		},

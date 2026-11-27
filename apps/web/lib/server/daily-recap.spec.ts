@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
-import { resolveShiftDayLogs } from "./services";
+import { computePenalty } from "../pdf-design";
+import {
+	evaluateRecapDay,
+	resolveShiftDayLogs,
+	selectBestShiftForDay,
+} from "./services";
 
 const services = readFileSync(
 	resolve(process.cwd(), "lib/server/services.ts"),
@@ -168,4 +173,136 @@ test("perubahan shift pegawai dan rentang shift tersinkron penuh dengan rekap ha
 	assert.match(services, /T00:00:00\+07:00/);
 	assert.match(services, /const weekday = weekdayFromDateStr\(dateStr\)/);
 	assert.match(services, /shiftName: shift\?\.name \?\? null/);
+});
+
+test("evaluateRecapDay menghitung menit pulang cepat konsisten dengan toleransi dan cuti hari ini", () => {
+	const shift = {
+		startTime: "07:00",
+		endTime: "14:00",
+		toleranceMinutes: 15,
+		earlyOutTolerance: 15,
+	};
+	// Masuk 07:20 (5 mnt lewat toleransi 07:15) & pulang 13:40 (5 mnt sebelum batas 13:45)
+	const both = evaluateRecapDay({
+		dateStr: "2026-04-06",
+		todayStr: "2026-04-10",
+		isWorkDay: true,
+		hasApprovedLeave: false,
+		inLog: { timestamp: wib("07:20") },
+		outLog: { timestamp: wib("13:40") },
+		shift,
+	});
+	assert.equal(both.status, "LATE");
+	assert.equal(both.lateMinutes, 5);
+	assert.equal(both.earlyOutMinutes, 5);
+	assert.equal(both.presentInc, 1);
+
+	// Cuti yang disetujui pada hari ini harus langsung berstatus LEAVE, bukan IN_PROGRESS
+	const leaveToday = evaluateRecapDay({
+		dateStr: "2026-04-10",
+		todayStr: "2026-04-10",
+		isWorkDay: true,
+		hasApprovedLeave: true,
+		shift,
+	});
+	assert.equal(leaveToday.status, "LEAVE");
+	assert.equal(leaveToday.leaveInc, 1);
+	assert.equal(leaveToday.absentInc, 0);
+
+	// Hari ini tanpa log dan tanpa cuti tetap IN_PROGRESS (bukan ABSENT)
+	const inProgress = evaluateRecapDay({
+		dateStr: "2026-04-10",
+		todayStr: "2026-04-10",
+		isWorkDay: true,
+		hasApprovedLeave: false,
+		shift,
+	});
+	assert.equal(inProgress.status, "IN_PROGRESS");
+	assert.equal(inProgress.absentInc, 0);
+});
+
+test("computePenalty tidak menghitung hari ini yang sedang berjalan sebagai lupa absen", () => {
+	const result = computePenalty(
+		{
+			totalLateMinutesSum: 0,
+			totalEarlyOutMinutesSum: 0,
+			totalAbsent: 0,
+			totalLeave: 0,
+			days: [
+				{
+					date: "2026-11-25",
+					isWorkDay: true,
+					isHoliday: false,
+					status: "PRESENT",
+					clockIn: "07:00",
+					clockOut: null,
+				},
+				{
+					date: "2026-11-26",
+					isWorkDay: true,
+					isHoliday: false,
+					status: "PRESENT",
+					clockIn: "07:05",
+					clockOut: null,
+				},
+			],
+		},
+		"2026-11-26",
+	);
+	assert.equal(result.missed, 1);
+	assert.equal(result.penaltyPunch, 0);
+});
+
+test("selectBestShiftForDay memecah seri multi-shift berdasarkan jarak jam terdekat", () => {
+	const shiftPagi = {
+		id: 1,
+		startTime: "07:00",
+		endTime: "14:00",
+		minInTime: "05:00",
+		maxLateTime: "14:00",
+		minOutTime: "14:01",
+		maxOutTime: "22:00",
+	};
+	const shiftSiang = {
+		id: 2,
+		startTime: "14:00",
+		endTime: "21:00",
+		minInTime: "12:00",
+		maxLateTime: "16:00",
+		minOutTime: "18:00",
+		maxOutTime: "23:00",
+	};
+	const matched = selectBestShiftForDay(
+		[
+			{ id: 10, timestamp: wib("13:55"), type: "IN" },
+			{ id: 11, timestamp: wib("21:05"), type: "OUT" },
+		],
+		[shiftPagi, shiftSiang],
+	);
+	assert.equal(matched.shift?.id, 2);
+	assert.equal(matched.inLog?.id, 10);
+	assert.equal(matched.outLog?.id, 11);
+
+	// Single scan IN jam 13:55 juga memilih Shift Siang, bukan Shift Pagi
+	const singleIn = selectBestShiftForDay(
+		[{ id: 12, timestamp: wib("13:55"), type: "IN" }],
+		[shiftPagi, shiftSiang],
+	);
+	assert.equal(singleIn.shift?.id, 2);
+});
+
+test("ekspor Excel memakai fgColor (bukan bgColor) untuk pattern solid", () => {
+	assert.doesNotMatch(services, /pattern:\s*"solid",\s*bgColor:/);
+});
+
+test("statistik dashboard memakai rentang hari Asia/Jakarta (+07:00), bukan lokal server", () => {
+	assert.doesNotMatch(services, /today\.setHours\(0, 0, 0, 0\)/);
+	assert.match(
+		services,
+		/const todayStart = new Date\(`\$\{todayStr\}T00:00:00\.000\+07:00`\);/,
+	);
+	assert.match(
+		services,
+		/const todayEnd = new Date\(`\$\{todayStr\}T23:59:59\.999\+07:00`\);/,
+	);
 });

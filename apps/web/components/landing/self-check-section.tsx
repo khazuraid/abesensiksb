@@ -128,8 +128,7 @@ function statusMeta(entry: {
 	variant: "success" | "warning" | "destructive" | "info" | "default";
 } {
 	if (entry.isHoliday) return { label: "LIBUR NASIONAL", variant: "default" };
-	if (!entry.isWorkDay && entry.status === "OFF")
-		return { label: "HARI LIBUR", variant: "default" };
+	if (!entry.isWorkDay) return { label: "HARI LIBUR", variant: "default" };
 	switch (entry.status) {
 		case "PRESENT":
 			return { label: "HADIR TEPAT", variant: "success" };
