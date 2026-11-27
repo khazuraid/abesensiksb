@@ -1281,8 +1281,214 @@ export type LeaveFilter = {
 	limit?: number;
 	search?: string;
 };
+// Default batas cuti ASN/PNS (PP No. 11/2017 jo. PP No. 17/2020 & PerBKN No. 24/2017 jo. PerBKN No. 7/2021)
+export const DEFAULT_LEAVE_QUOTAS = {
+	annual: 12,
+	sick: 14,
+	permission: 30,
+	maternity: 90,
+} as const;
+
+export interface LeaveQuotas {
+	annual: number;
+	sick: number;
+	permission: number;
+	maternity: number;
+}
+
+const LEAVE_QUOTA_KEYS: Record<keyof LeaveQuotas, string> = {
+	annual: "LEAVE_QUOTA_ANNUAL",
+	sick: "LEAVE_QUOTA_SICK",
+	permission: "LEAVE_QUOTA_PERMISSION",
+	maternity: "LEAVE_QUOTA_MATERNITY",
+};
+
+function parseUtcDate(dateStr: string) {
+	const [y, m, d] = dateStr.split("-").map(Number);
+	if (!y || !m || !d) return null;
+	return Date.UTC(y, m - 1, d);
+}
+
+export function countLeaveDaysInYear(
+	startDate: string,
+	endDate: string,
+	year?: number,
+) {
+	const startMs = parseUtcDate(startDate);
+	const endMs = parseUtcDate(endDate);
+	if (startMs === null || endMs === null || startMs > endMs) return 0;
+	const clampedStart =
+		year !== undefined ? Math.max(startMs, Date.UTC(year, 0, 1)) : startMs;
+	const clampedEnd =
+		year !== undefined ? Math.min(endMs, Date.UTC(year, 11, 31)) : endMs;
+	if (clampedStart > clampedEnd) return 0;
+	return Math.floor((clampedEnd - clampedStart) / 86_400_000) + 1;
+}
+
+export function summarizeEmployeeLeaves(
+	employees: Array<{
+		id: number;
+		name: string;
+		employeeCode: string;
+		department: string | null;
+	}>,
+	leaveRows: Array<{
+		employeeId: number;
+		type: string;
+		startDate: string;
+		endDate: string;
+		status: string;
+	}>,
+	year: number,
+	quotas: LeaveQuotas = DEFAULT_LEAVE_QUOTAS,
+) {
+	const usage = new Map<
+		number,
+		{
+			annual: number;
+			sick: number;
+			permission: number;
+			maternity: number;
+			other: number;
+		}
+	>();
+	for (const leave of leaveRows) {
+		if (leave.status !== "APPROVED") continue;
+		const days = countLeaveDaysInYear(leave.startDate, leave.endDate, year);
+		if (days <= 0) continue;
+		const bucket = usage.get(leave.employeeId) ?? {
+			annual: 0,
+			sick: 0,
+			permission: 0,
+			maternity: 0,
+			other: 0,
+		};
+		if (leave.type === "ANNUAL") bucket.annual += days;
+		else if (leave.type === "SICK") bucket.sick += days;
+		else if (leave.type === "PERMISSION") bucket.permission += days;
+		else if (leave.type === "MATERNITY") bucket.maternity += days;
+		else bucket.other += days;
+		usage.set(leave.employeeId, bucket);
+	}
+	return employees.map((emp) => {
+		const used = usage.get(emp.id) ?? {
+			annual: 0,
+			sick: 0,
+			permission: 0,
+			maternity: 0,
+			other: 0,
+		};
+		const totalLeaveUsed =
+			used.annual + used.permission + used.maternity + used.other;
+		return {
+			employeeId: emp.id,
+			name: emp.name,
+			employeeCode: emp.employeeCode,
+			department: emp.department ?? "",
+			annualUsed: used.annual,
+			annualLimit: quotas.annual,
+			annualRemaining: quotas.annual - used.annual,
+			sickUsed: used.sick,
+			sickLimit: quotas.sick,
+			sickRemaining: quotas.sick - used.sick,
+			permissionUsed: used.permission,
+			permissionLimit: quotas.permission,
+			maternityUsed: used.maternity,
+			maternityLimit: quotas.maternity,
+			otherUsed: used.other,
+			totalLeaveUsed,
+			totalAllUsed: totalLeaveUsed + used.sick,
+		};
+	});
+}
+
 export class LeavesService {
-	constructor(private db: Db) {}
+	constructor(
+		private db: Db,
+		private settings?: SettingsService,
+	) {}
+	async getQuotas(): Promise<LeaveQuotas> {
+		if (!this.settings) return { ...DEFAULT_LEAVE_QUOTAS };
+		const entries = await Promise.all(
+			(Object.keys(LEAVE_QUOTA_KEYS) as Array<keyof LeaveQuotas>).map(
+				async (field) => {
+					const raw = await this.settings!.get(LEAVE_QUOTA_KEYS[field]);
+					const parsed = raw !== null ? Number.parseInt(raw, 10) : Number.NaN;
+					const valid =
+						Number.isInteger(parsed) && parsed >= 0 && parsed <= 366;
+					return [field, valid ? parsed : DEFAULT_LEAVE_QUOTAS[field]] as const;
+				},
+			),
+		);
+		return Object.fromEntries(entries) as unknown as LeaveQuotas;
+	}
+	async updateQuotas(quotas: LeaveQuotas): Promise<LeaveQuotas> {
+		if (!this.settings)
+			throw new ApiError(500, "Settings service is unavailable");
+		await this.settings.setBulk({
+			LEAVE_QUOTA_ANNUAL: String(quotas.annual),
+			LEAVE_QUOTA_SICK: String(quotas.sick),
+			LEAVE_QUOTA_PERMISSION: String(quotas.permission),
+			LEAVE_QUOTA_MATERNITY: String(quotas.maternity),
+		});
+		return quotas;
+	}
+	async getSummary(
+		filter: { year?: number; employeeId?: number; search?: string } = {},
+	) {
+		const year = filter.year ?? new Date().getFullYear();
+		const yearStart = `${year}-01-01`;
+		const yearEnd = `${year}-12-31`;
+		const empWhere = and(
+			eq(schema.employees.isActive, true),
+			filter.employeeId
+				? eq(schema.employees.id, filter.employeeId)
+				: undefined,
+			filter.search
+				? or(
+						ilike(schema.employees.name, `%${filter.search}%`),
+						ilike(schema.employees.employeeCode, `%${filter.search}%`),
+					)
+				: undefined,
+		);
+		const [employees, leaveRows, quotas] = await Promise.all([
+			this.db
+				.select({
+					id: schema.employees.id,
+					name: schema.employees.name,
+					employeeCode: schema.employees.employeeCode,
+					department: schema.employees.department,
+				})
+				.from(schema.employees)
+				.where(empWhere)
+				.orderBy(asc(schema.employees.name)),
+			this.db
+				.select({
+					employeeId: schema.leaves.employeeId,
+					type: schema.leaves.type,
+					startDate: schema.leaves.startDate,
+					endDate: schema.leaves.endDate,
+					status: schema.leaves.status,
+				})
+				.from(schema.leaves)
+				.where(
+					and(
+						eq(schema.leaves.status, "APPROVED"),
+						lte(schema.leaves.startDate, yearEnd),
+						gte(schema.leaves.endDate, yearStart),
+						filter.employeeId
+							? eq(schema.leaves.employeeId, filter.employeeId)
+							: undefined,
+					),
+				),
+			this.getQuotas(),
+		]);
+		return {
+			year,
+			quotas,
+			summary: summarizeEmployeeLeaves(employees, leaveRows, year, quotas),
+		};
+	}
 	async findAll(filter: LeaveFilter = {}) {
 		const pagination = normalizePageParams(filter);
 		const conditions: SQL[] = [];
@@ -1299,6 +1505,7 @@ export class LeavesService {
 		const query = this.db
 			.select({
 				id: schema.leaves.id,
+				employeeId: schema.leaves.employeeId,
 				type: schema.leaves.type,
 				startDate: schema.leaves.startDate,
 				endDate: schema.leaves.endDate,
@@ -1325,8 +1532,12 @@ export class LeavesService {
 				eq(schema.leaves.employeeId, schema.employees.id),
 			)
 			.where(where);
+		const rows = await query.limit(pagination.limit).offset(pagination.offset);
 		return {
-			data: await query.limit(pagination.limit).offset(pagination.offset),
+			data: rows.map((row) => ({
+				...row,
+				days: countLeaveDaysInYear(row.startDate, row.endDate),
+			})),
 			meta: createPageMeta(total, pagination),
 		};
 	}
@@ -1547,6 +1758,10 @@ const SETTING_KEYS = new Set([
 	"TELEGRAM_NOTIFY_DEVICE_OFFLINE",
 	"HOLIDAY_API_URL",
 	"HOLIDAY_API_KEY",
+	"LEAVE_QUOTA_ANNUAL",
+	"LEAVE_QUOTA_SICK",
+	"LEAVE_QUOTA_PERMISSION",
+	"LEAVE_QUOTA_MATERNITY",
 ]);
 export class SettingsService {
 	constructor(private db: Db) {}

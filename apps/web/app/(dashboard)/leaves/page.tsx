@@ -6,7 +6,11 @@ import {
 	CalendarOff,
 	Check,
 	Clock,
+	HeartPulse,
 	Plus,
+	RotateCcw,
+	Search,
+	Settings2,
 	Trash2,
 	UserCheck,
 	X as XIcon,
@@ -32,14 +36,50 @@ import api from "@/lib/api";
 
 interface Leave {
 	id: number;
+	employeeId?: number;
 	type: string;
 	startDate: string;
 	endDate: string;
+	days?: number;
 	reason: string | null;
 	status: "PENDING" | "APPROVED" | "REJECTED";
 	createdAt: string;
 	employee: { name: string; employeeCode: string } | null;
 }
+
+interface LeaveQuotas {
+	annual: number;
+	sick: number;
+	permission: number;
+	maternity: number;
+}
+
+interface EmployeeLeaveSummary {
+	employeeId: number;
+	name: string;
+	employeeCode: string;
+	department: string;
+	annualUsed: number;
+	annualLimit: number;
+	annualRemaining: number;
+	sickUsed: number;
+	sickLimit: number;
+	sickRemaining: number;
+	permissionUsed: number;
+	permissionLimit: number;
+	maternityUsed: number;
+	maternityLimit: number;
+	otherUsed: number;
+	totalLeaveUsed: number;
+	totalAllUsed: number;
+}
+
+const ASN_DEFAULT_QUOTAS: LeaveQuotas = {
+	annual: 12,
+	sick: 14,
+	permission: 30,
+	maternity: 90,
+};
 
 const typeLabels: Record<string, string> = {
 	ANNUAL: "Cuti Tahunan",
@@ -51,7 +91,13 @@ const typeLabels: Record<string, string> = {
 
 export default function LeavesPage() {
 	const queryClient = useQueryClient();
+	const currentYear = new Date().getFullYear();
+	const [year, setYear] = React.useState(currentYear);
+	const [summarySearch, setSummarySearch] = React.useState("");
 	const [showForm, setShowForm] = React.useState(false);
+	const [showQuotaModal, setShowQuotaModal] = React.useState(false);
+	const [quotaForm, setQuotaForm] =
+		React.useState<LeaveQuotas>(ASN_DEFAULT_QUOTAS);
 	const [form, setForm] = React.useState({
 		employeeId: "",
 		type: "ANNUAL",
@@ -62,19 +108,56 @@ export default function LeavesPage() {
 
 	const [page, setPage] = React.useState(1);
 
+	const { data: me } = useQuery<{ role?: string }>({
+		queryKey: ["auth-me"],
+		queryFn: async () => (await api.get("/auth/me")).data,
+	});
+	const isManager = me?.role === "ADMIN" || me?.role === "HRD";
+
 	const { data: response, isLoading } = useQuery({
 		queryKey: ["leaves", page],
 		queryFn: async () => (await api.get(`/leaves?page=${page}&limit=10`)).data,
 	});
 
+	const { data: summaryResponse, isLoading: isLoadingSummary } = useQuery<{
+		year: number;
+		quotas: LeaveQuotas;
+		summary: EmployeeLeaveSummary[];
+	}>({
+		queryKey: ["leaves-summary", year, summarySearch],
+		queryFn: async () =>
+			(
+				await api.get(
+					`/leaves/summary?year=${year}&search=${encodeURIComponent(summarySearch)}`,
+				)
+			).data,
+	});
+
 	const leaves: Leave[] = response?.data || [];
 	const meta = response?.meta;
+	const quotas = summaryResponse?.quotas ?? ASN_DEFAULT_QUOTAS;
+	const summaryList = summaryResponse?.summary ?? [];
 
 	const { data: employeeResponse } = useQuery<{ data: Employee[] }>({
 		queryKey: ["employees-list"],
 		queryFn: async () => (await api.get("/employees?page=1&limit=100")).data,
+		enabled: isManager,
 	});
 	const employees = employeeResponse?.data || [];
+
+	const saveQuotaMutation = useMutation({
+		mutationFn: async (data: LeaveQuotas) => {
+			return (await api.patch("/leaves/quotas", data)).data;
+		},
+		onSuccess: () => {
+			queryClient.invalidateQueries({ queryKey: ["leaves-summary"] });
+			setShowQuotaModal(false);
+			toast.success("Batas cuti tahunan berhasil diperbarui");
+		},
+		onError: (err: any) => {
+			toast.error(err.response?.data?.message || "Gagal menyimpan batas cuti");
+		},
+	});
 
 	const createMutation = useMutation({
 		mutationFn: async (data: typeof form) => {
@@ -85,6 +168,7 @@ export default function LeavesPage() {
 		},
 		onSuccess: () => {
 			queryClient.invalidateQueries({ queryKey: ["leaves"] });
+			queryClient.invalidateQueries({ queryKey: ["leaves-summary"] });
 			setShowForm(false);
 			setForm({
 				employeeId: "",
@@ -108,6 +192,7 @@ export default function LeavesPage() {
 		},
 		onSuccess: () => {
 			queryClient.invalidateQueries({ queryKey: ["leaves"] });
+			queryClient.invalidateQueries({ queryKey: ["leaves-summary"] });
 			queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
 			toast.success("Pengajuan cuti disetujui");
 		},
@@ -119,6 +204,7 @@ export default function LeavesPage() {
 		},
 		onSuccess: () => {
 			queryClient.invalidateQueries({ queryKey: ["leaves"] });
+			queryClient.invalidateQueries({ queryKey: ["leaves-summary"] });
 			queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
 			toast.info("Pengajuan cuti ditolak");
 		},
@@ -130,34 +216,84 @@ export default function LeavesPage() {
 		},
 		onSuccess: () => {
 			queryClient.invalidateQueries({ queryKey: ["leaves"] });
+			queryClient.invalidateQueries({ queryKey: ["leaves-summary"] });
 			toast.success("Data cuti dihapus");
 		},
 	});
 
 	const pendingCount = leaves.filter((l) => l.status === "PENDING").length;
-	const approvedCount = leaves.filter((l) => l.status === "APPROVED").length;
+	const totalLeaveDaysSum = React.useMemo(
+		() => summaryList.reduce((acc, s) => acc + s.totalLeaveUsed, 0),
+		[summaryList],
+	);
+	const totalSickDaysSum = React.useMemo(
+		() => summaryList.reduce((acc, s) => acc + s.sickUsed, 0),
+		[summaryList],
+	);
+	const selectedEmployeeSummary = React.useMemo(
+		() =>
+			summaryList.find((s) => String(s.employeeId) === form.employeeId) ?? null,
+		[summaryList, form.employeeId],
+	);
 
 	return (
 		<div className="page-shell space-y-6">
 			{/* Level 1: Page Header */}
 			<PageHeader
 				title="Manajemen Cuti & Izin"
-				description="Verifikasi permohonan cuti tahunan, izin sakit, dan ketidakhadiran pegawai."
+				description="Pantau sisa cuti, total cuti & sakit per pegawai, serta verifikasi permohonan ketidakhadiran."
 				action={
-					<Button
-						variant="primary"
-						size="sm"
-						onClick={() => setShowForm(true)}
-						className="gap-1.5"
-					>
-						<Plus className="h-4 w-4" />
-						Ajukan Cuti
-					</Button>
+					<div className="flex flex-wrap items-center gap-2">
+						<select
+							aria-label="Pilih tahun cuti"
+							value={year}
+							onChange={(e) => setYear(Number(e.target.value))}
+							className="h-8 rounded-[6px] border border-border bg-card px-2.5 text-xs font-mono text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
+						>
+							{[currentYear - 1, currentYear, currentYear + 1].map((y) => (
+								<option key={y} value={y}>
+									Tahun {y}
+								</option>
+							))}
+						</select>
+						{isManager && (
+							<Button
+								variant="outline"
+								size="sm"
+								onClick={() => {
+									setQuotaForm(quotas);
+									setShowQuotaModal(true);
+								}}
+								className="gap-1.5"
+							>
+								<Settings2 className="h-4 w-4" />
+								Atur Batas Cuti
+							</Button>
+						)}
+						<Button
+							variant="primary"
+							size="sm"
+							onClick={() => {
+								const selfRow = summaryList[0];
+								if (!isManager && selfRow) {
+									setForm((prev) => ({
+										...prev,
+										employeeId: String(selfRow.employeeId),
+									}));
+								}
+								setShowForm(true);
+							}}
+							className="gap-1.5"
+						>
+							<Plus className="h-4 w-4" />
+							Ajukan Cuti
+						</Button>
+					</div>
 				}
 			/>
 
 			{/* KPI Stat Cards */}
-			<div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+			<div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
 				<StatCard
 					title="Total Pengajuan"
 					value={meta?.total ?? leaves.length}
@@ -171,11 +307,138 @@ export default function LeavesPage() {
 					description="Perlu tindakan verifikasi"
 				/>
 				<StatCard
-					title="Telah Disetujui"
-					value={approvedCount}
+					title={`Total Cuti (${year})`}
+					value={`${totalLeaveDaysSum} Hari`}
 					icon={<UserCheck className="h-4 w-4 text-emerald-600" />}
-					description="Cuti berstatus aktif"
+					description={`Batas cuti tahunan: ${quotas.annual} hr/pegawai`}
 				/>
+				<StatCard
+					title={`Total Sakit (${year})`}
+					value={`${totalSickDaysSum} Hari`}
+					icon={<HeartPulse className="h-4 w-4 text-rose-600" />}
+					description={`Batas sakit (surat dokter): ${quotas.sick} hr/pegawai`}
+				/>
+			</div>
+
+			{/* Rekap Sisa Cuti & Sakit Pegawai */}
+			<div className="overflow-hidden rounded-[8px] border border-border bg-card [&>div]:rounded-none [&>div]:border-0">
+				<div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3">
+					<div>
+						<h2 className="text-sm font-semibold text-foreground">
+							Rekap Sisa Cuti &amp; Sakit Pegawai ({year})
+						</h2>
+						<p className="text-[11px] text-muted-foreground">
+							Acuan ASN/PNS (PP 11/2017 jo. PP 17/2020 &amp; PerBKN 24/2017):
+							Tahunan {quotas.annual} hr · Sakit {quotas.sick} hr · Izin/Alasan
+							Penting {quotas.permission} hr · Melahirkan {quotas.maternity} hr
+						</p>
+					</div>
+					{isManager && (
+						<div className="relative w-full sm:w-60">
+							<Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+							<Input
+								placeholder="Cari pegawai atau NIP..."
+								value={summarySearch}
+								onChange={(e) => setSummarySearch(e.target.value)}
+								className="pl-8 text-xs h-8"
+							/>
+						</div>
+					)}
+				</div>
+				<div className="max-h-72 overflow-y-auto">
+					<Table>
+						<TableHeader>
+							<TableRow>
+								<TableHead>NIP</TableHead>
+								<TableHead>Nama Pegawai</TableHead>
+								<TableHead className="text-center">Cuti Tahunan</TableHead>
+								<TableHead className="text-center">Sisa Cuti</TableHead>
+								<TableHead className="text-center">Sakit</TableHead>
+								<TableHead className="text-center">Izin / Lainnya</TableHead>
+								<TableHead className="text-center">
+									Total Cuti &amp; Sakit
+								</TableHead>
+							</TableRow>
+						</TableHeader>
+						<TableBody>
+							{isLoadingSummary ? (
+								[1, 2, 3].map((k) => (
+									<TableRow key={k} className="animate-pulse">
+										<TableCell colSpan={7} className="h-10 bg-card" />
+									</TableRow>
+								))
+							) : summaryList.length === 0 ? (
+								<TableRow>
+									<TableCell
+										colSpan={7}
+										className="py-8 text-center text-xs text-muted-foreground"
+									>
+										Tidak ada data pegawai ditemukan.
+									</TableCell>
+								</TableRow>
+							) : (
+								summaryList.map((row) => {
+									const otherDays =
+										row.permissionUsed + row.maternityUsed + row.otherUsed;
+									return (
+										<TableRow key={row.employeeId}>
+											<TableCell className="font-mono text-xs text-muted-foreground">
+												{row.employeeCode}
+											</TableCell>
+											<TableCell className="font-semibold text-foreground">
+												{row.name}
+											</TableCell>
+											<TableCell className="text-center font-mono text-xs">
+												<span className="font-bold text-foreground">
+													{row.annualUsed}
+												</span>
+												<span className="text-muted-foreground">
+													{" "}
+													/ {row.annualLimit} hr
+												</span>
+											</TableCell>
+											<TableCell className="text-center">
+												<Badge
+													variant={
+														row.annualRemaining <= 0
+															? "destructive"
+															: row.annualRemaining <= 3
+																? "warning"
+																: "success"
+													}
+													className="font-mono text-[11px]"
+												>
+													{row.annualRemaining} hr
+												</Badge>
+											</TableCell>
+											<TableCell className="text-center font-mono text-xs">
+												<span
+													className={
+														row.sickRemaining <= 0
+															? "font-bold text-rose-700"
+															: "font-bold text-amber-700"
+													}
+												>
+													{row.sickUsed}
+												</span>
+												<span className="text-muted-foreground">
+													{" "}
+													/ {row.sickLimit} hr
+												</span>
+											</TableCell>
+											<TableCell className="text-center font-mono text-xs text-muted-foreground">
+												{otherDays} hr
+											</TableCell>
+											<TableCell className="text-center font-mono text-xs font-bold text-foreground">
+												{row.totalAllUsed} hr
+											</TableCell>
+										</TableRow>
+									);
+								})
+							)}
+						</TableBody>
+					</Table>
+				</div>
 			</div>
 
 			{/* Table Container */}
@@ -188,6 +451,7 @@ export default function LeavesPage() {
 							<TableHead>Jenis Cuti</TableHead>
 							<TableHead>Mulai</TableHead>
 							<TableHead>Selesai</TableHead>
+							<TableHead className="text-center">Durasi</TableHead>
 							<TableHead>Keterangan</TableHead>
 							<TableHead>Status</TableHead>
 							<TableHead className="text-right">Aksi</TableHead>
@@ -197,13 +461,13 @@ export default function LeavesPage() {
 						{isLoading ? (
 							[1, 2, 3].map((k) => (
 								<TableRow key={k} className="animate-pulse">
-									<TableCell colSpan={8} className="h-12 bg-card" />
+									<TableCell colSpan={9} className="h-12 bg-card" />
 								</TableRow>
 							))
 						) : leaves.length === 0 ? (
 							<TableRow>
 								<TableCell
-									colSpan={8}
+									colSpan={9}
 									className="py-10 text-center text-xs text-muted-foreground"
 								>
 									Tidak ada permohonan cuti.
@@ -226,6 +490,9 @@ export default function LeavesPage() {
 									</TableCell>
 									<TableCell className="font-mono text-xs text-muted-foreground">
 										{leave.endDate}
+									</TableCell>
+									<TableCell className="text-center font-mono text-xs font-semibold text-foreground">
+										{leave.days ?? "—"} hr
 									</TableCell>
 									<TableCell className="text-xs text-muted-foreground max-w-xs truncate">
 										{leave.reason || "—"}
@@ -344,15 +611,47 @@ export default function LeavesPage() {
 								onChange={(e) =>
 									setForm({ ...form, employeeId: e.target.value })
 								}
-								className="flex h-9 w-full rounded-[6px] border border-border bg-card px-3 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
+								disabled={!isManager}
+								className="flex h-9 w-full rounded-[6px] border border-border bg-card px-3 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20 disabled:opacity-70"
 							>
 								<option value="">Pilih pegawai...</option>
-								{employees.map((emp) => (
+								{(isManager
+									? employees
+									: summaryList.map((s) => ({
+											id: s.employeeId,
+											name: s.name,
+											employeeCode: s.employeeCode,
+										}))
+								).map((emp) => (
 									<option key={emp.id} value={emp.id}>
 										{emp.name} ({emp.employeeCode})
 									</option>
 								))}
 							</select>
+							{selectedEmployeeSummary && (
+								<div className="rounded-[6px] border border-border bg-muted/30 px-3 py-2 text-[11px] font-mono flex flex-wrap items-center justify-between gap-2">
+									<span>
+										Sisa Cuti Tahunan {year}:{" "}
+										<strong
+											className={
+												selectedEmployeeSummary.annualRemaining <= 0
+													? "text-destructive"
+													: "text-emerald-700"
+											}
+										>
+											{selectedEmployeeSummary.annualRemaining} /{" "}
+											{selectedEmployeeSummary.annualLimit} hr
+										</strong>
+									</span>
+									<span>
+										Sakit terpakai:{" "}
+										<strong>
+											{selectedEmployeeSummary.sickUsed} /{" "}
+											{selectedEmployeeSummary.sickLimit} hr
+										</strong>
+									</span>
+								</div>
+							)}
 						</div>
 
 						<div className="space-y-1.5">
@@ -411,6 +710,168 @@ export default function LeavesPage() {
 								onChange={(e) => setForm({ ...form, reason: e.target.value })}
 								placeholder="Contoh: Keperluan keluarga mendesak"
 							/>
+						</div>
+					</div>
+				</Modal>
+			)}
+
+			{/* Modal Pengaturan Batas Cuti */}
+			{showQuotaModal && isManager && (
+				<Modal
+					open={showQuotaModal}
+					onOpenChange={setShowQuotaModal}
+					title="Atur Batas Cuti (Hari/Tahun)"
+					description="Default mengikuti aturan cuti ASN/PNS (PP 11/2017 jo. PP 17/2020 & PerBKN 24/2017). Dapat disesuaikan dengan kebijakan instansi."
+					footer={
+						<div className="flex w-full items-center justify-between gap-2">
+							<Button
+								type="button"
+								variant="ghost"
+								size="sm"
+								onClick={() => setQuotaForm(ASN_DEFAULT_QUOTAS)}
+								className="gap-1.5 text-xs"
+							>
+								<RotateCcw className="h-3.5 w-3.5" />
+								Reset Default ASN
+							</Button>
+							<div className="flex items-center gap-2">
+								<Button
+									variant="outline"
+									size="sm"
+									onClick={() => setShowQuotaModal(false)}
+									disabled={saveQuotaMutation.isPending}
+								>
+									Batal
+								</Button>
+								<Button
+									variant="primary"
+									size="sm"
+									onClick={() => saveQuotaMutation.mutate(quotaForm)}
+									disabled={saveQuotaMutation.isPending}
+								>
+									{saveQuotaMutation.isPending
+										? "Menyimpan..."
+										: "Simpan Batas"}
+								</Button>
+							</div>
+						</div>
+					}
+				>
+					<div className="space-y-4">
+						<div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+							<div className="space-y-1.5">
+								<label
+									htmlFor="quota-annual"
+									className="text-xs font-semibold uppercase tracking-wider text-muted-foreground font-mono"
+								>
+									Cuti Tahunan (hari)
+								</label>
+								<Input
+									id="quota-annual"
+									type="number"
+									min={0}
+									max={366}
+									value={quotaForm.annual}
+									onChange={(e) =>
+										setQuotaForm({
+											...quotaForm,
+											annual: Math.max(
+												0,
+												Math.min(366, Number(e.target.value) || 0),
+											),
+										})
+									}
+									className="font-mono text-xs"
+								/>
+								<p className="text-[11px] text-muted-foreground">
+									Standar ASN: 12 hari kerja/tahun
+								</p>
+							</div>
+							<div className="space-y-1.5">
+								<label
+									htmlFor="quota-sick"
+									className="text-xs font-semibold uppercase tracking-wider text-muted-foreground font-mono"
+								>
+									Cuti Sakit (hari)
+								</label>
+								<Input
+									id="quota-sick"
+									type="number"
+									min={0}
+									max={366}
+									value={quotaForm.sick}
+									onChange={(e) =>
+										setQuotaForm({
+											...quotaForm,
+											sick: Math.max(
+												0,
+												Math.min(366, Number(e.target.value) || 0),
+											),
+										})
+									}
+									className="font-mono text-xs"
+								/>
+								<p className="text-[11px] text-muted-foreground">
+									Ambang surat dokter ASN: 14 hari (&gt;14 hari perlu dokter
+									pemerintah)
+								</p>
+							</div>
+							<div className="space-y-1.5">
+								<label
+									htmlFor="quota-permission"
+									className="text-xs font-semibold uppercase tracking-wider text-muted-foreground font-mono"
+								>
+									Izin / Alasan Penting (hari)
+								</label>
+								<Input
+									id="quota-permission"
+									type="number"
+									min={0}
+									max={366}
+									value={quotaForm.permission}
+									onChange={(e) =>
+										setQuotaForm({
+											...quotaForm,
+											permission: Math.max(
+												0,
+												Math.min(366, Number(e.target.value) || 0),
+											),
+										})
+									}
+									className="font-mono text-xs"
+								/>
+								<p className="text-[11px] text-muted-foreground">
+									Standar ASN: maksimal 1 bulan (30 hari)
+								</p>
+							</div>
+							<div className="space-y-1.5">
+								<label
+									htmlFor="quota-maternity"
+									className="text-xs font-semibold uppercase tracking-wider text-muted-foreground font-mono"
+								>
+									Cuti Melahirkan (hari)
+								</label>
+								<Input
+									id="quota-maternity"
+									type="number"
+									min={0}
+									max={366}
+									value={quotaForm.maternity}
+									onChange={(e) =>
+										setQuotaForm({
+											...quotaForm,
+											maternity: Math.max(
+												0,
+												Math.min(366, Number(e.target.value) || 0),
+											),
+										})
+									}
+									className="font-mono text-xs"
+								/>
+								<p className="text-[11px] text-muted-foreground">
+									Standar ASN: 3 bulan (90 hari)
+								</p>
+							</div>
 						</div>
 					</div>
 				</Modal>

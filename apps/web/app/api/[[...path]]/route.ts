@@ -71,6 +71,12 @@ const leaveSchema = z.object({
 	endDate: z.string().date(),
 	reason: z.string().max(2000).optional(),
 });
+const leaveQuotasSchema = z.object({
+	annual: z.number().int().min(0).max(366),
+	sick: z.number().int().min(0).max(366),
+	permission: z.number().int().min(0).max(366),
+	maternity: z.number().int().min(0).max(366),
+});
 const selfCheckVerifySchema = z.object({
 	employeeId: z.number().int().positive(),
 	employeeCode: z
@@ -254,6 +260,24 @@ export async function GET(request: NextRequest) {
 						: request.nextUrl.searchParams.get("employeeId")
 							? positiveInt(request.nextUrl.searchParams.get("employeeId"))
 							: undefined;
+				if (path[1] === "summary") {
+					const rawYear = request.nextUrl.searchParams.get("year");
+					const parsedYear = rawYear
+						? Number(rawYear)
+						: new Date().getFullYear();
+					if (
+						!Number.isInteger(parsedYear) ||
+						parsedYear < 2000 ||
+						parsedYear > 2100
+					) {
+						throw new ApiError(400, "Invalid year parameter");
+					}
+					return leaves.getSummary({
+						year: parsedYear,
+						employeeId,
+						search: request.nextUrl.searchParams.get("search") || undefined,
+					});
+				}
 				return leaves.findAll({ ...pageParams(request), employeeId });
 			}
 			case "attendance-corrections":
@@ -646,6 +670,12 @@ export async function PATCH(request: NextRequest) {
 				);
 			case "leaves":
 				requireRole(user, [...managers]);
+				if (path[1] === "quotas") {
+					const data = parseWith(leaveQuotasSchema, body);
+					return audited(user.userId, "UPDATE", "leave-quotas", data, () =>
+						leaves.updateQuotas(data),
+					);
+				}
 				if (path[2] === "approve" || path[2] === "reject") {
 					const data = parseWith(reviewSchema, body ?? {});
 					return audited(
