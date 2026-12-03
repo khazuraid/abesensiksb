@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import * as schema from "@adms/database";
 import { and, between, eq, gte, inArray, lte, sql } from "drizzle-orm";
 
@@ -24,6 +24,7 @@ export interface OpenWaAntiBanConfig {
 export interface OpenWaSettings {
 	enabled: boolean;
 	apiUrl: string;
+	sessionId: string;
 	apiKey: string;
 	webhookSecret: string;
 	groupId: string;
@@ -51,6 +52,7 @@ export interface OpenWaIncomingMessage {
 const OPENWA_SETTING_KEYS = [
 	"OPENWA_ENABLED",
 	"OPENWA_API_URL",
+	"OPENWA_SESSION_ID",
 	"OPENWA_API_KEY",
 	"OPENWA_WEBHOOK_SECRET",
 	"OPENWA_GROUP_ID",
@@ -181,6 +183,31 @@ export function formatWhatsAppChatId(raw: string): string {
 	return digits ? `${digits}@c.us` : "";
 }
 
+export function normalizeOpenWaBaseUrl(
+	rawUrl: string,
+	configuredSessionId = "",
+): { baseUrl: string; sessionId: string } {
+	const trimmed = rawUrl.trim().replace(/\/+$/, "");
+	if (!trimmed) return { baseUrl: "", sessionId: configuredSessionId.trim() };
+	try {
+		const parsed = new URL(trimmed);
+		const sessionMatch = parsed.pathname.match(/\/api\/sessions\/([^/]+)/i);
+		const extracted = sessionMatch?.[1]
+			? decodeURIComponent(sessionMatch[1])
+			: "";
+		const cleanPath = parsed.pathname
+			.replace(/\/api\/sessions\/.*$/i, "")
+			.replace(/\/api\/?$/i, "")
+			.replace(/\/+$/, "");
+		return {
+			baseUrl: `${parsed.origin}${cleanPath}`,
+			sessionId: configuredSessionId.trim() || extracted,
+		};
+	} catch {
+		return { baseUrl: trimmed, sessionId: configuredSessionId.trim() };
+	}
+}
+
 export function verifyOpenWaWebhookSecret(
 	expected: string,
 	provided: string | undefined,
@@ -192,13 +219,36 @@ export function verifyOpenWaWebhookSecret(
 	return timingSafeEqual(a, b);
 }
 
+export function verifyOpenWaHmacSignature(
+	secret: string,
+	rawBody: string | Buffer,
+	signatureHeader: string | undefined,
+): boolean {
+	if (!secret || !signatureHeader) return false;
+	const expectedHex = createHmac("sha256", secret)
+		.update(rawBody)
+		.digest("hex");
+	const cleaned = signatureHeader.trim().replace(/^sha256=/i, "");
+	const a = Buffer.from(expectedHex, "utf8");
+	const b = Buffer.from(cleaned.toLowerCase(), "utf8");
+	if (a.length !== b.length) return false;
+	return timingSafeEqual(a, b);
+}
+
 export function parseOpenWaIncomingEvent(
 	payload: unknown,
 ): OpenWaIncomingMessage | null {
 	if (!payload || typeof payload !== "object") return null;
 	const root = payload as Record<string, unknown>;
-	const event = typeof root.event === "string" ? root.event : "onMessage";
-	if (event !== "onMessage" && event !== "onAnyMessage") return null;
+	const event =
+		typeof root.event === "string" ? root.event : "message.received";
+	if (
+		event !== "message.received" &&
+		event !== "onMessage" &&
+		event !== "onAnyMessage"
+	) {
+		return null;
+	}
 	const data = (
 		root.data && typeof root.data === "object" ? root.data : root
 	) as Record<string, unknown>;
@@ -264,6 +314,7 @@ export class OpenWaClient {
 	private config: OpenWaSettings = {
 		enabled: false,
 		apiUrl: "",
+		sessionId: "",
 		apiKey: "",
 		webhookSecret: "",
 		groupId: "",
@@ -293,6 +344,10 @@ export class OpenWaClient {
 		},
 	};
 	private lastRefresh = 0;
+	private resolvedGatewayMode: "gateway" | "legacy" | null = null;
+	private autoSessionId = "";
+	private lastSessionLookup = 0;
+	private gatewayPresenceSupported = true;
 	private sendChain: Promise<unknown> = Promise.resolve();
 	private hourlySentTimestamps: number[] = [];
 	private dailySentTimestamps: number[] = [];
@@ -324,9 +379,26 @@ export class OpenWaClient {
 			);
 		}
 		const map = Object.fromEntries(rows.map((r) => [r.key, r.value ?? ""]));
-		const apiUrl = (map.OPENWA_API_URL || process.env.OPENWA_API_URL || "")
-			.trim()
-			.replace(/\/+$/, "");
+		const rawApiUrl = (
+			map.OPENWA_API_URL ||
+			process.env.OPENWA_API_URL ||
+			""
+		).trim();
+		const rawSessionId = (
+			map.OPENWA_SESSION_ID ||
+			process.env.OPENWA_SESSION_ID ||
+			""
+		).trim();
+		const { baseUrl: apiUrl, sessionId } = normalizeOpenWaBaseUrl(
+			rawApiUrl,
+			rawSessionId,
+		);
+		if (apiUrl !== this.config.apiUrl || sessionId !== this.config.sessionId) {
+			this.resolvedGatewayMode = null;
+			this.autoSessionId = "";
+			this.lastSessionLookup = 0;
+			this.gatewayPresenceSupported = true;
+		}
 		const enabledRaw = map.OPENWA_ENABLED || process.env.OPENWA_ENABLED || "";
 		const enabled =
 			enabledRaw === "true" || (enabledRaw === "" && Boolean(apiUrl));
@@ -356,6 +428,7 @@ export class OpenWaClient {
 		this.config = {
 			enabled: enabled && Boolean(apiUrl),
 			apiUrl,
+			sessionId,
 			apiKey: (map.OPENWA_API_KEY || process.env.OPENWA_API_KEY || "").trim(),
 			webhookSecret: (
 				map.OPENWA_WEBHOOK_SECRET ||
@@ -439,8 +512,104 @@ export class OpenWaClient {
 		return true;
 	}
 
+	private buildHeaders(cfg: OpenWaSettings, includeJson = true) {
+		return {
+			...(includeJson ? { "Content-Type": "application/json" } : {}),
+			...(cfg.apiKey ? { "X-API-Key": cfg.apiKey, api_key: cfg.apiKey } : {}),
+		};
+	}
+
+	private async resolveTransport(cfg: OpenWaSettings): Promise<{
+		mode: "gateway" | "legacy";
+		sessionId: string;
+	}> {
+		const now = Date.now();
+		const isUuidLike =
+			/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+				cfg.sessionId,
+			);
+		if (cfg.sessionId && isUuidLike) {
+			return { mode: "gateway", sessionId: cfg.sessionId };
+		}
+		if (
+			this.resolvedGatewayMode &&
+			now - this.lastSessionLookup < 60_000 &&
+			(this.resolvedGatewayMode === "legacy" || Boolean(this.autoSessionId))
+		) {
+			return {
+				mode: this.resolvedGatewayMode,
+				sessionId: this.autoSessionId,
+			};
+		}
+		this.lastSessionLookup = now;
+		try {
+			const res = await fetch(`${cfg.apiUrl}/api/sessions`, {
+				method: "GET",
+				headers: this.buildHeaders(cfg, false),
+				signal: AbortSignal.timeout(10_000),
+			});
+			if (res.status === 404) {
+				this.resolvedGatewayMode = "legacy";
+				this.autoSessionId = "";
+				return { mode: "legacy", sessionId: "" };
+			}
+			if (res.ok) {
+				const json = (await res.json().catch(() => null)) as unknown;
+				const list = Array.isArray(json)
+					? json
+					: json && typeof json === "object"
+						? Array.isArray((json as { data?: unknown }).data)
+							? (json as { data: unknown[] }).data
+							: Array.isArray((json as { sessions?: unknown }).sessions)
+								? (json as { sessions: unknown[] }).sessions
+								: []
+						: [];
+				const sessions = list
+					.filter((item): item is Record<string, unknown> =>
+						Boolean(item && typeof item === "object"),
+					)
+					.map((item) => ({
+						id:
+							(typeof item.id === "string" && item.id) ||
+							(typeof item.sessionId === "string" && item.sessionId) ||
+							"",
+						name: typeof item.name === "string" ? item.name : "",
+						status: String(item.status ?? "").toLowerCase(),
+					}))
+					.filter((s) => Boolean(s.id));
+				const matchedByConfig = cfg.sessionId
+					? sessions.find(
+							(s) =>
+								s.id === cfg.sessionId ||
+								s.name.toLowerCase() === cfg.sessionId.toLowerCase(),
+						)
+					: undefined;
+				const picked =
+					matchedByConfig ??
+					sessions.find(
+						(s) =>
+							s.status === "ready" ||
+							s.status === "connected" ||
+							s.status === "working" ||
+							s.status === "open",
+					) ??
+					sessions[0];
+				this.resolvedGatewayMode = "gateway";
+				this.autoSessionId = picked?.id ?? cfg.sessionId;
+				return { mode: "gateway", sessionId: this.autoSessionId };
+			}
+		} catch {
+			// Fallback to gateway if configured
+		}
+		return {
+			mode: this.resolvedGatewayMode ?? "gateway",
+			sessionId: this.autoSessionId || cfg.sessionId,
+		};
+	}
+
 	private async ensureNumberRegistered(
 		cfg: OpenWaSettings,
+		transport: { mode: "gateway" | "legacy"; sessionId: string },
 		chatId: string,
 	): Promise<boolean> {
 		if (!chatId.endsWith("@c.us") || !cfg.antiBan.checkNumberBeforeSend) {
@@ -449,7 +618,42 @@ export class OpenWaClient {
 		const verifiedExpiry = this.verifiedTargets.get(chatId);
 		if (verifiedExpiry && Date.now() < verifiedExpiry) return true;
 		try {
-			const res = await this.postOpenWa(cfg, "checkNumberStatus", {
+			if (transport.mode === "gateway") {
+				if (!transport.sessionId) return true;
+				const digits = normalizeWhatsappNumber(chatId);
+				if (!digits) return true;
+				const res = await fetch(
+					`${cfg.apiUrl}/api/sessions/${encodeURIComponent(transport.sessionId)}/contacts/check/${digits}`,
+					{
+						method: "GET",
+						headers: this.buildHeaders(cfg, false),
+						signal: AbortSignal.timeout(10_000),
+					},
+				);
+				if (!res.ok) return true;
+				const json = (await res.json().catch(() => null)) as {
+					exists?: boolean;
+					isRegistered?: boolean;
+					numberExists?: boolean;
+					data?: { exists?: boolean; isRegistered?: boolean };
+				} | null;
+				const info = json?.data ?? json;
+				if (
+					info &&
+					(info.exists === false ||
+						info.isRegistered === false ||
+						json?.numberExists === false)
+				) {
+					this.invalidTargets.set(chatId, Date.now() + 24 * 3_600_000);
+					this.logger.warn(
+						`OpenWA pre-check: number not registered on WA, cached 24h (${chatId})`,
+					);
+					return false;
+				}
+				this.verifiedTargets.set(chatId, Date.now() + 7 * 86_400_000);
+				return true;
+			}
+			const res = await this.postLegacyOpenWa(cfg, "checkNumberStatus", {
 				contactId: chatId,
 			});
 			if (!res.ok) return true;
@@ -476,20 +680,45 @@ export class OpenWaClient {
 		}
 	}
 
-	private async postOpenWa(
+	private async postLegacyOpenWa(
 		cfg: OpenWaSettings,
 		endpoint: string,
 		args: Record<string, unknown>,
 	) {
 		return fetch(`${cfg.apiUrl}/${endpoint}`, {
 			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				...(cfg.apiKey ? { api_key: cfg.apiKey } : {}),
-			},
+			headers: this.buildHeaders(cfg, true),
 			body: JSON.stringify({ args }),
 			signal: AbortSignal.timeout(15_000),
 		});
+	}
+
+	private async setTypingPresence(
+		cfg: OpenWaSettings,
+		transport: { mode: "gateway" | "legacy"; sessionId: string },
+		chatId: string,
+		typing: boolean,
+	) {
+		if (transport.mode === "gateway") {
+			if (!transport.sessionId || !this.gatewayPresenceSupported) return;
+			const res = await fetch(
+				`${cfg.apiUrl}/api/sessions/${encodeURIComponent(transport.sessionId)}/chats/${encodeURIComponent(chatId)}/presence`,
+				{
+					method: "POST",
+					headers: this.buildHeaders(cfg, true),
+					body: JSON.stringify({ state: typing ? "typing" : "paused" }),
+					signal: AbortSignal.timeout(8_000),
+				},
+			).catch(() => null);
+			if (res?.status === 404) {
+				this.gatewayPresenceSupported = false;
+			}
+			return;
+		}
+		await this.postLegacyOpenWa(cfg, "simulateTyping", {
+			to: chatId,
+			on: typing,
+		}).catch(() => undefined);
 	}
 
 	private async executeSendText(
@@ -513,6 +742,13 @@ export class OpenWaClient {
 		if (this.isTargetCachedInvalid(chatId)) {
 			this.logger.warn(`OpenWA skipped cached invalid target ${chatId}`);
 			return false;
+		}
+
+		const transport = await this.resolveTransport(cfg);
+		if (transport.mode === "gateway" && !transport.sessionId) {
+			throw new Error(
+				"OpenWA sessionId tidak ditemukan / belum ada sesi aktif",
+			);
 		}
 
 		const useAntiBan = cfg.antiBan.enabled && !options.bypassAntiBan;
@@ -561,36 +797,45 @@ export class OpenWaClient {
 				return false;
 			}
 
-			const registered = await this.ensureNumberRegistered(cfg, chatId);
+			const registered = await this.ensureNumberRegistered(
+				cfg,
+				transport,
+				chatId,
+			);
 			if (!registered) return false;
 
 			const delayMs = computeAntiBanDelayMs(cfg.antiBan, this.batchCounter);
 			await this.sleep(delayMs);
 
 			if (cfg.antiBan.simulateTyping) {
-				await this.postOpenWa(cfg, "simulateTyping", {
-					to: chatId,
-					on: true,
-				}).catch(() => undefined);
+				await this.setTypingPresence(cfg, transport, chatId, true);
 				await this.sleep(computeTypingDurationMs(content.length));
 			}
 		}
 
 		try {
-			const response = await this.postOpenWa(cfg, "sendText", {
-				to: chatId,
-				content,
-			});
+			const response =
+				transport.mode === "gateway"
+					? await fetch(
+							`${cfg.apiUrl}/api/sessions/${encodeURIComponent(transport.sessionId)}/messages/send-text`,
+							{
+								method: "POST",
+								headers: this.buildHeaders(cfg, true),
+								body: JSON.stringify({ chatId, text: content }),
+								signal: AbortSignal.timeout(15_000),
+							},
+						)
+					: await this.postLegacyOpenWa(cfg, "sendText", {
+							to: chatId,
+							content,
+						});
 			if (useAntiBan && cfg.antiBan.simulateTyping) {
-				await this.postOpenWa(cfg, "simulateTyping", {
-					to: chatId,
-					on: false,
-				}).catch(() => undefined);
+				await this.setTypingPresence(cfg, transport, chatId, false);
 			}
 			if (!response.ok) {
 				const detail = await response.text().catch(() => "");
 				if (
-					/not registered|invalid wid|no lid|404/i.test(detail) &&
+					/not registered|invalid wid|no lid/i.test(detail) &&
 					chatId.endsWith("@c.us")
 				) {
 					this.invalidTargets.set(chatId, Date.now() + 24 * 3_600_000);

@@ -29,11 +29,20 @@ interface Setting {
 	value: string | null;
 }
 
+interface OpenWaSessionInfo {
+	id: string;
+	name: string | null;
+	status: string;
+	phoneNumber: string | null;
+}
+
 interface OpenWaStatus {
 	configured: boolean;
 	enabled: boolean;
 	connected: boolean;
 	hostNumber: string | null;
+	sessionId?: string | null;
+	sessions?: OpenWaSessionInfo[];
 	message: string;
 }
 
@@ -50,6 +59,7 @@ const defaults = {
 	TELEGRAM_NOTIFY_DEVICE_OFFLINE: "true",
 	OPENWA_ENABLED: "false",
 	OPENWA_API_URL: "",
+	OPENWA_SESSION_ID: "",
 	OPENWA_API_KEY: "",
 	OPENWA_WEBHOOK_SECRET: "",
 	OPENWA_GROUP_ID: "",
@@ -379,13 +389,34 @@ export default function SettingsPage() {
 									) : (
 										<XCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
 									)}
-									<div>
+									<div className="space-y-1.5 flex-1">
 										<p className="font-semibold">{openWaStatus.message}</p>
 										{openWaStatus.hostNumber && (
 											<p className="font-mono text-[11px] opacity-80">
 												Nomor Host: {openWaStatus.hostNumber}
 											</p>
 										)}
+										{openWaStatus.sessions &&
+											openWaStatus.sessions.length > 0 && (
+												<div className="pt-1 flex flex-wrap gap-1.5">
+													{openWaStatus.sessions.map((s) => (
+														<button
+															key={s.id}
+															type="button"
+															onClick={() =>
+																setChanges({
+																	...changes,
+																	OPENWA_SESSION_ID: s.id,
+																})
+															}
+															className="rounded border border-current/25 bg-white/70 px-2 py-0.5 font-mono text-[10px] hover:bg-white transition-colors"
+															title="Klik untuk memakai Session ID ini"
+														>
+															{s.name || s.id.slice(0, 8)} · {s.status}
+														</button>
+													))}
+												</div>
+											)}
 									</div>
 								</div>
 							)}
@@ -414,22 +445,48 @@ export default function SettingsPage() {
 							</label>
 
 							<div className="space-y-4">
-								<div className="space-y-1.5">
-									<label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground font-mono">
-										URL OpenWA Easy API
-									</label>
-									<Input
-										value={form.OPENWA_API_URL}
-										onChange={(e) =>
-											setChanges({ ...changes, OPENWA_API_URL: e.target.value })
-										}
-										placeholder="Contoh: http://openwa:8002"
-										className="font-mono text-xs"
-									/>
-									<p className="text-[11px] text-muted-foreground">
-										Alamat HTTP REST server OpenWA (default Docker Compose:{" "}
-										<code>http://openwa:8002</code>).
-									</p>
+								<div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+									<div className="space-y-1.5">
+										<label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground font-mono">
+											URL Server OpenWA
+										</label>
+										<Input
+											value={form.OPENWA_API_URL}
+											onChange={(e) =>
+												setChanges({
+													...changes,
+													OPENWA_API_URL: e.target.value,
+												})
+											}
+											placeholder="Contoh: http://localhost:2785 atau https://openwa.domain.com"
+											className="font-mono text-xs"
+										/>
+										<p className="text-[11px] text-muted-foreground">
+											Mendukung OpenWA Gateway (<code>/api/sessions</code>)
+											maupun Easy API legacy.
+										</p>
+									</div>
+
+									<div className="space-y-1.5">
+										<label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground font-mono">
+											Session ID (UUID OpenWA — Opsional)
+										</label>
+										<Input
+											value={form.OPENWA_SESSION_ID}
+											onChange={(e) =>
+												setChanges({
+													...changes,
+													OPENWA_SESSION_ID: e.target.value,
+												})
+											}
+											placeholder="Kosongkan untuk auto-detect sesi aktif"
+											className="font-mono text-xs"
+										/>
+										<p className="text-[11px] text-muted-foreground">
+											Biarkan kosong untuk deteksi sesi <code>ready</code>{" "}
+											otomatis dari OpenWA, atau isi UUID / nama sesi.
+										</p>
+									</div>
 								</div>
 
 								<div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -446,7 +503,7 @@ export default function SettingsPage() {
 													OPENWA_API_KEY: e.target.value,
 												})
 											}
-											placeholder="Header api_key OpenWA"
+											placeholder="Header X-API-Key dari dashboard OpenWA"
 											className="font-mono text-xs"
 										/>
 									</div>
@@ -487,9 +544,10 @@ export default function SettingsPage() {
 									/>
 									<p className="text-[11px] text-muted-foreground">
 										Gunakan format <code>...@g.us</code> untuk grup WA atau
-										nomor HP (<code>628...</code>) untuk admin tunggal. Endpoint
-										webhook bot: <code>/api/webhooks/openwa</code> (atau{" "}
-										<code>http://absensi:8888/webhooks/openwa</code>).
+										nomor HP (<code>628...</code>) untuk admin tunggal.
+										Daftarkan webhook event <code>message.received</code> ke{" "}
+										<code>/api/webhooks/openwa</code> (mendukung verifikasi{" "}
+										<code>X-OpenWA-Signature</code>).
 									</p>
 								</div>
 

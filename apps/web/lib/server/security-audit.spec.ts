@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
 import { NextRequest } from "next/server";
 import { ApiError, handle } from "./api";
 import {
+	extractSessionsList,
 	formatWhatsAppChatId,
+	normalizeOpenWaEndpoint,
 	normalizeWhatsappNumber,
+	verifyOpenWaHmacSignature,
 	verifySecretConstantTime,
 } from "./openwa";
 import { AdmsService } from "./services";
@@ -67,10 +71,31 @@ test("GET /api/users/:id uses findPublicOne without exposing password hash", () 
 	assert.match(apiRoute, /users\.findPublicOne/);
 });
 
-test("OpenWA web helpers normalize Indonesian phone numbers and verify secrets", () => {
+test("OpenWA web helpers normalize Indonesian phone numbers, gateway URLs, sessions, and HMAC signatures", () => {
 	assert.equal(normalizeWhatsappNumber("0856-7890-1234"), "6285678901234");
 	assert.equal(formatWhatsAppChatId("085678901234"), "6285678901234@c.us");
 	assert.equal(formatWhatsAppChatId("120363000000@g.us"), "120363000000@g.us");
 	assert.equal(verifySecretConstantTime("secret-1", "secret-1"), true);
 	assert.equal(verifySecretConstantTime("secret-1", "secret-2"), false);
+	assert.deepEqual(
+		normalizeOpenWaEndpoint(
+			"https://wa.example.com/api/sessions/abc-123/messages/send-text",
+		),
+		{ baseUrl: "https://wa.example.com", sessionId: "abc-123" },
+	);
+	assert.deepEqual(normalizeOpenWaEndpoint("http://localhost:2785/api/"), {
+		baseUrl: "http://localhost:2785",
+		sessionId: "",
+	});
+	const sessions = extractSessionsList({
+		data: [
+			{ id: "sess-1", name: "Main", status: "ready", phoneNumber: "62812" },
+		],
+	});
+	assert.equal(sessions.length, 1);
+	assert.equal(sessions[0]?.id, "sess-1");
+	const raw = JSON.stringify({ event: "message.received" });
+	const sig = `sha256=${createHmac("sha256", "whsec").update(raw).digest("hex")}`;
+	assert.equal(verifyOpenWaHmacSignature("whsec", raw, sig), true);
+	assert.equal(verifyOpenWaHmacSignature("whsec", raw, "sha256=bad"), false);
 });

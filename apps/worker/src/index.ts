@@ -12,7 +12,11 @@ import {
 	workerPort,
 } from "./config.js";
 import { WorkerCron } from "./cron.js";
-import { OpenWaClient, verifyOpenWaWebhookSecret } from "./openwa.js";
+import {
+	OpenWaClient,
+	verifyOpenWaHmacSignature,
+	verifyOpenWaWebhookSecret,
+} from "./openwa.js";
 import {
 	type AttendanceLogJob,
 	processAttendanceJob,
@@ -27,7 +31,7 @@ import { TelegramBot } from "./telegram.js";
 
 const MAX_WEBHOOK_BYTES = 262_144;
 
-async function readJsonBody(request: IncomingMessage): Promise<unknown> {
+async function readRawBody(request: IncomingMessage): Promise<Buffer> {
 	const chunks: Buffer[] = [];
 	let total = 0;
 	for await (const chunk of request) {
@@ -38,8 +42,7 @@ async function readJsonBody(request: IncomingMessage): Promise<unknown> {
 		}
 		chunks.push(buf);
 	}
-	if (!total) return null;
-	return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+	return Buffer.concat(chunks);
 }
 
 const healthQueue = new Queue("adms-logs", { connection: redisConnection() });
@@ -85,25 +88,44 @@ const httpServer = createServer(async (request, response) => {
 	}
 	if (request.method === "POST" && reqUrl.pathname === "/webhooks/openwa") {
 		try {
+			const rawBody = await readRawBody(request);
 			const cfg = await openwa.refreshSettings(false);
 			if (cfg.webhookSecret) {
+				const hmacSig =
+					typeof request.headers["x-openwa-signature"] === "string"
+						? request.headers["x-openwa-signature"]
+						: undefined;
 				const provided =
 					(typeof request.headers["x-openwa-secret"] === "string"
 						? request.headers["x-openwa-secret"]
+						: undefined) ||
+					(typeof request.headers["x-api-key"] === "string"
+						? request.headers["x-api-key"]
 						: undefined) ||
 					(typeof request.headers.api_key === "string"
 						? request.headers.api_key
 						: undefined) ||
 					reqUrl.searchParams.get("secret") ||
 					undefined;
-				if (!verifyOpenWaWebhookSecret(cfg.webhookSecret, provided)) {
+				const validHmac = verifyOpenWaHmacSignature(
+					cfg.webhookSecret,
+					rawBody,
+					hmacSig,
+				);
+				const validDirect = verifyOpenWaWebhookSecret(
+					cfg.webhookSecret,
+					provided,
+				);
+				if (!validHmac && !validDirect) {
 					response
 						.writeHead(401, { "content-type": "application/json" })
 						.end(JSON.stringify({ error: "Unauthorized webhook" }));
 					return;
 				}
 			}
-			const payload = await readJsonBody(request);
+			const payload = rawBody.byteLength
+				? JSON.parse(rawBody.toString("utf8"))
+				: null;
 			const result = await openwa.handleWebhook(payload);
 			response
 				.writeHead(200, { "content-type": "application/json" })

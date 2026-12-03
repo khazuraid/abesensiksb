@@ -9,9 +9,11 @@ import {
 	computeTypingDurationMs,
 	formatWhatsAppChatId,
 	isWithinQuietHours,
+	normalizeOpenWaBaseUrl,
 	normalizeWhatsappNumber,
 	parseOpenWaIncomingEvent,
 	pickGreeting,
+	verifyOpenWaHmacSignature,
 	verifyOpenWaWebhookSecret,
 } from "./openwa.js";
 import { formatWebhookPayload, processAttendanceJob } from "./processor.js";
@@ -137,7 +139,7 @@ test("OpenWA phone formatting, webhook secret, and payload parsing work reliably
 	assert.equal(verifyOpenWaWebhookSecret("my-secret", "my-secret"), true);
 	assert.equal(verifyOpenWaWebhookSecret("my-secret", "wrong"), false);
 	const parsed = parseOpenWaIncomingEvent({
-		event: "onMessage",
+		event: "message.received",
 		data: {
 			from: "6281234567890@c.us",
 			body: " /absenku ",
@@ -153,6 +155,19 @@ test("OpenWA phone formatting, webhook secret, and payload parsing work reliably
 		isGroupMsg: false,
 		fromMe: false,
 	});
+	assert.deepEqual(
+		normalizeOpenWaBaseUrl(
+			"https://wa.example.com/api/sessions/uuid-1/messages/send-text",
+		),
+		{ baseUrl: "https://wa.example.com", sessionId: "uuid-1" },
+	);
+	const raw = '{"event":"message.received"}';
+	const sig = `sha256=${createHmac("sha256", "whsec").update(raw).digest("hex")}`;
+	assert.equal(verifyOpenWaHmacSignature("whsec", raw, sig), true);
+	assert.equal(
+		verifyOpenWaHmacSignature("whsec", raw, "sha256=deadbeef"),
+		false,
+	);
 });
 
 test("attendance worker runs checkpointed whatsapp side effect when configured", async () => {
