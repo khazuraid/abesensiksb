@@ -7,9 +7,11 @@ import { NextRequest } from "next/server";
 import { ApiError, handle } from "./api";
 import {
 	extractSessionsList,
+	extractWebhooksList,
 	formatWhatsAppChatId,
 	normalizeOpenWaEndpoint,
 	normalizeWhatsappNumber,
+	resolveOpenWaWebhookUrl,
 	verifyOpenWaHmacSignature,
 	verifySecretConstantTime,
 } from "./openwa";
@@ -73,8 +75,13 @@ test("GET /api/users/:id uses findPublicOne without exposing password hash", () 
 
 test("OpenWA web helpers normalize Indonesian phone numbers, gateway URLs, sessions, and HMAC signatures", () => {
 	assert.equal(normalizeWhatsappNumber("0856-7890-1234"), "6285678901234");
+	assert.equal(
+		normalizeWhatsappNumber("6285678901234:12@s.whatsapp.net"),
+		"6285678901234",
+	);
 	assert.equal(formatWhatsAppChatId("085678901234"), "6285678901234@c.us");
 	assert.equal(formatWhatsAppChatId("120363000000@g.us"), "120363000000@g.us");
+	assert.equal(formatWhatsAppChatId("998877@lid"), "998877@lid");
 	assert.equal(verifySecretConstantTime("secret-1", "secret-1"), true);
 	assert.equal(verifySecretConstantTime("secret-1", "secret-2"), false);
 	assert.deepEqual(
@@ -98,4 +105,28 @@ test("OpenWA web helpers normalize Indonesian phone numbers, gateway URLs, sessi
 	const sig = `sha256=${createHmac("sha256", "whsec").update(raw).digest("hex")}`;
 	assert.equal(verifyOpenWaHmacSignature("whsec", raw, sig), true);
 	assert.equal(verifyOpenWaHmacSignature("whsec", raw, "sha256=bad"), false);
+	assert.equal(
+		resolveOpenWaWebhookUrl("", "https://absensi.example.com"),
+		"https://absensi.example.com/api/webhooks/openwa",
+	);
+	assert.equal(
+		resolveOpenWaWebhookUrl("https://absensi.example.com/"),
+		"https://absensi.example.com/api/webhooks/openwa",
+	);
+	assert.equal(
+		resolveOpenWaWebhookUrl("http://absensi:8888/webhooks/openwa"),
+		"http://absensi:8888/webhooks/openwa",
+	);
+	const hooks = extractWebhooksList({
+		data: [
+			{
+				id: "wh-1",
+				url: "https://absensi.example.com/api/webhooks/openwa",
+				events: ["message.received"],
+				isActive: true,
+			},
+		],
+	});
+	assert.equal(hooks.length, 1);
+	assert.equal(hooks[0]?.id, "wh-1");
 });

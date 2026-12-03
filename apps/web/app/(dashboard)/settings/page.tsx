@@ -43,6 +43,11 @@ interface OpenWaStatus {
 	hostNumber: string | null;
 	sessionId?: string | null;
 	sessions?: OpenWaSessionInfo[];
+	webhook?: {
+		registered: boolean;
+		url: string | null;
+		count: number;
+	};
 	message: string;
 }
 
@@ -62,6 +67,7 @@ const defaults = {
 	OPENWA_SESSION_ID: "",
 	OPENWA_API_KEY: "",
 	OPENWA_WEBHOOK_SECRET: "",
+	OPENWA_WEBHOOK_URL: "",
 	OPENWA_GROUP_ID: "",
 	OPENWA_NOTIFY_ATTENDANCE_GROUP: "true",
 	OPENWA_NOTIFY_ATTENDANCE_EMPLOYEE: "true",
@@ -120,16 +126,54 @@ export default function SettingsPage() {
 
 	const saveMutation = useMutation({
 		mutationFn: async (data: typeof defaults) => {
-			return (await api.put("/settings", data)).data;
+			return (await api.put("/settings", data)).data as {
+				message?: string;
+				webhookSync?: {
+					synced: boolean;
+					message: string;
+					secretGenerated?: boolean;
+				};
+			};
 		},
-		onSuccess: () => {
+		onSuccess: (res) => {
 			queryClient.invalidateQueries({ queryKey: ["settings"] });
 			queryClient.invalidateQueries({ queryKey: ["openwa-status"] });
 			setChanges({});
-			toast.success("Konfigurasi sistem berhasil disimpan");
+			if (res?.webhookSync?.synced) {
+				toast.success(`Konfigurasi disimpan · ${res.webhookSync.message}`);
+			} else if (res?.webhookSync && !res.webhookSync.synced) {
+				toast.success("Konfigurasi sistem berhasil disimpan");
+				toast.warning(`Webhook OpenWA: ${res.webhookSync.message}`);
+			} else {
+				toast.success("Konfigurasi sistem berhasil disimpan");
+			}
 		},
-		onError: (err: any) => {
+		onError: (err: { response?: { data?: { message?: string } } }) => {
 			toast.error(err.response?.data?.message || "Gagal menyimpan konfigurasi");
+		},
+	});
+
+	const syncWebhookMutation = useMutation({
+		mutationFn: async (webhookUrl?: string) => {
+			return (
+				await api.post("/openwa/sync-webhook", {
+					webhookUrl: webhookUrl?.trim() || undefined,
+				})
+			).data as { synced: boolean; message: string };
+		},
+		onSuccess: (res) => {
+			queryClient.invalidateQueries({ queryKey: ["settings"] });
+			queryClient.invalidateQueries({ queryKey: ["openwa-status"] });
+			if (res.synced) {
+				toast.success(res.message);
+			} else {
+				toast.warning(res.message);
+			}
+		},
+		onError: (err: { response?: { data?: { message?: string } } }) => {
+			toast.error(
+				err.response?.data?.message || "Gagal menyinkronkan webhook OpenWA",
+			);
 		},
 	});
 
@@ -140,7 +184,7 @@ export default function SettingsPage() {
 		onSuccess: () => {
 			toast.success("Pesan uji WhatsApp (OpenWA) berhasil dikirim");
 		},
-		onError: (err: any) => {
+		onError: (err: { response?: { data?: { message?: string } } }) => {
 			toast.error(
 				err.response?.data?.message || "Gagal mengirim pesan uji OpenWA",
 			);
@@ -360,19 +404,41 @@ export default function SettingsPage() {
 										arah.
 									</p>
 								</div>
-								<Button
-									type="button"
-									variant="outline"
-									size="sm"
-									onClick={() => void refetchWaStatus()}
-									disabled={checkingWa}
-									className="gap-1.5 text-xs"
-								>
-									<RefreshCw
-										className={cn("h-3.5 w-3.5", checkingWa && "animate-spin")}
-									/>
-									Cek Status
-								</Button>
+								<div className="flex flex-wrap items-center gap-2">
+									<Button
+										type="button"
+										variant="outline"
+										size="sm"
+										onClick={() =>
+											syncWebhookMutation.mutate(form.OPENWA_WEBHOOK_URL)
+										}
+										disabled={syncWebhookMutation.isPending}
+										className="gap-1.5 text-xs"
+									>
+										{syncWebhookMutation.isPending ? (
+											<Loader2 className="h-3.5 w-3.5 animate-spin" />
+										) : (
+											<RefreshCw className="h-3.5 w-3.5" />
+										)}
+										Sinkronkan Webhook
+									</Button>
+									<Button
+										type="button"
+										variant="outline"
+										size="sm"
+										onClick={() => void refetchWaStatus()}
+										disabled={checkingWa}
+										className="gap-1.5 text-xs"
+									>
+										<RefreshCw
+											className={cn(
+												"h-3.5 w-3.5",
+												checkingWa && "animate-spin",
+											)}
+										/>
+										Cek Status
+									</Button>
+								</div>
 							</div>
 
 							{openWaStatus && (
@@ -394,6 +460,19 @@ export default function SettingsPage() {
 										{openWaStatus.hostNumber && (
 											<p className="font-mono text-[11px] opacity-80">
 												Nomor Host: {openWaStatus.hostNumber}
+											</p>
+										)}
+										{openWaStatus.webhook && (
+											<p className="font-mono text-[11px] opacity-90">
+												Webhook Bot 2-Arah:{" "}
+												<span className="font-semibold">
+													{openWaStatus.webhook.registered
+														? "Terdaftar Otomatis"
+														: "Belum Terdaftar"}
+												</span>
+												{openWaStatus.webhook.url
+													? ` (${openWaStatus.webhook.url})`
+													: ""}
 											</p>
 										)}
 										{openWaStatus.sessions &&
@@ -510,7 +589,7 @@ export default function SettingsPage() {
 
 									<div className="space-y-1.5">
 										<label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground font-mono">
-											Webhook Secret (Bot 2-Arah)
+											Webhook Secret (Bot 2-Arah — Otomatis)
 										</label>
 										<Input
 											type="password"
@@ -521,10 +600,34 @@ export default function SettingsPage() {
 													OPENWA_WEBHOOK_SECRET: e.target.value,
 												})
 											}
-											placeholder="Secret verifikasi webhook masuk"
+											placeholder="Kosongkan agar dibuat otomatis saat sinkronisasi"
 											className="font-mono text-xs"
 										/>
 									</div>
+								</div>
+
+								<div className="space-y-1.5">
+									<label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground font-mono">
+										URL Webhook Aplikasi (Otomatis)
+									</label>
+									<Input
+										value={form.OPENWA_WEBHOOK_URL}
+										onChange={(e) =>
+											setChanges({
+												...changes,
+												OPENWA_WEBHOOK_URL: e.target.value,
+											})
+										}
+										placeholder="Kosongkan untuk auto-detect: https://domain-anda.com/api/webhooks/openwa"
+										className="font-mono text-xs"
+									/>
+									<p className="text-[11px] text-muted-foreground">
+										Didaftarkan otomatis ke OpenWA Gateway saat{" "}
+										<strong>Simpan Konfigurasi</strong> maupun saat worker
+										berjalan (event <code>message.received</code> + verifikasi
+										HMAC <code>X-OpenWA-Signature</code>). Isi manual hanya jika
+										OpenWA mengakses server ini lewat alamat internal berbeda.
+									</p>
 								</div>
 
 								<div className="space-y-1.5">
@@ -545,9 +648,6 @@ export default function SettingsPage() {
 									<p className="text-[11px] text-muted-foreground">
 										Gunakan format <code>...@g.us</code> untuk grup WA atau
 										nomor HP (<code>628...</code>) untuk admin tunggal.
-										Daftarkan webhook event <code>message.received</code> ke{" "}
-										<code>/api/webhooks/openwa</code> (mendukung verifikasi{" "}
-										<code>X-OpenWA-Signature</code>).
 									</p>
 								</div>
 
@@ -1122,12 +1222,15 @@ export default function SettingsPage() {
 										/>
 										<div className="flex flex-col">
 											<span className="text-xs font-bold text-foreground">
-												Pengingat Lupa Absen Pagi / Masuk
+												Pengingat Lupa Absen Masuk (Sesuai Jadwal Shift)
 											</span>
 											<span className="text-xs text-muted-foreground">
 												Kirim pengingat otomatis ke WA pegawai yang terjadwal
-												shift hari ini tetapi belum absen masuk (melewati hari
-												libur &amp; cuti disetujui).
+												shift hari ini tetapi belum absen masuk. Shift pagi
+												mengikuti jam di bawah (setelah toleransi), sedangkan
+												shift siang/malam mengikuti jam masuk + toleransi
+												masing-masing shift (melewati hari libur &amp; cuti
+												disetujui).
 											</span>
 										</div>
 									</label>
@@ -1170,12 +1273,14 @@ export default function SettingsPage() {
 										/>
 										<div className="flex flex-col">
 											<span className="text-xs font-bold text-foreground">
-												Pengingat Lupa Absen Pulang / Keluar
+												Pengingat Lupa Absen Pulang (Sesuai Jadwal Shift)
 											</span>
 											<span className="text-xs text-muted-foreground">
 												Kirim pengingat otomatis ke WA pribadi pegawai &amp;
 												grup admin jika sudah absen masuk tetapi belum tercatat
-												absen pulang.
+												absen pulang sesuai rentang shift &amp; laporan
+												(otomatis menyesuaikan jam pulang masing-masing shift
+												dan melewati hari libur).
 											</span>
 										</div>
 									</label>

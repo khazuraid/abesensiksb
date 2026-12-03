@@ -2,17 +2,29 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import test from "node:test";
 import jwt from "jsonwebtoken";
+import {
+	buildDailyReportSummary,
+	buildEmployeeMonthlyRecap,
+	computeShiftClockInReminderWindow,
+	computeShiftClockOutReminderWindow,
+	evaluateScanForAlert,
+	type ShiftRule,
+	wibTimeStr,
+} from "./attendance-rules.js";
 import { workerCronSchedules } from "./cron.js";
 import {
 	clampInt,
 	computeAntiBanDelayMs,
 	computeTypingDurationMs,
+	extractOpenWaMessageId,
 	formatWhatsAppChatId,
 	isWithinQuietHours,
 	normalizeOpenWaBaseUrl,
 	normalizeWhatsappNumber,
+	parseMonthYearArgs,
 	parseOpenWaIncomingEvent,
 	pickGreeting,
+	resolveWorkerOpenWaWebhookUrl,
 	verifyOpenWaHmacSignature,
 	verifyOpenWaWebhookSecret,
 } from "./openwa.js";
@@ -381,4 +393,288 @@ test("webhook payload preserves the ADMS compatibility shape", () => {
 			workcode: 0,
 		},
 	);
+});
+
+const shiftPagi: ShiftRule = {
+	id: 1,
+	name: "Shift Pagi",
+	startTime: "07:00",
+	endTime: "14:00",
+	toleranceMinutes: 15,
+	earlyOutTolerance: 15,
+	minInTime: "05:00",
+	maxLateTime: "10:00",
+	minOutTime: "10:01",
+	maxOutTime: "16:00",
+	workDays: [1, 2, 3, 4, 5],
+	effectiveFrom: null,
+	effectiveTo: null,
+	isActive: true,
+};
+
+const shiftSiang: ShiftRule = {
+	id: 2,
+	name: "Shift Siang",
+	startTime: "14:00",
+	endTime: "21:00",
+	toleranceMinutes: 15,
+	earlyOutTolerance: 15,
+	minInTime: "12:00",
+	maxLateTime: "16:00",
+	minOutTime: "18:00",
+	maxOutTime: "23:00",
+	workDays: [1, 2, 3, 4, 5],
+	effectiveFrom: null,
+	effectiveTo: null,
+	isActive: true,
+};
+
+const wibAt = (date: string, hhmm: string) =>
+	new Date(`${date}T${hhmm}:00+07:00`);
+
+test("wibTimeStr produces colon-separated HH:mm compatible with quiet hours", () => {
+	const lateNight = wibAt("2026-04-06", "22:15");
+	const hhmm = wibTimeStr(lateNight);
+	assert.equal(hhmm, "22:15");
+	assert.equal(isWithinQuietHours(hhmm, "21:30", "05:30"), true);
+	assert.equal(wibTimeStr(wibAt("2026-04-06", "00:05")), "00:05");
+});
+
+test("OpenWA normalizes JIDs with device suffix, LID chats, Baileys payloads, and month/year args", () => {
+	assert.equal(
+		normalizeWhatsappNumber("6281234567890:12@s.whatsapp.net"),
+		"6281234567890",
+	);
+	assert.equal(formatWhatsAppChatId("123456789@lid"), "123456789@lid");
+	const baileysPayload = {
+		event: "messages.upsert",
+		data: {
+			key: {
+				id: "MSG-99",
+				remoteJid: "6281234567890@s.whatsapp.net",
+				fromMe: false,
+			},
+			message: {
+				extendedTextMessage: { text: "/laporan 11/2026" },
+			},
+		},
+	};
+	assert.equal(extractOpenWaMessageId(baileysPayload), "MSG-99");
+	assert.deepEqual(parseOpenWaIncomingEvent(baileysPayload), {
+		from: "6281234567890@s.whatsapp.net",
+		chatId: "6281234567890@s.whatsapp.net",
+		senderId: "6281234567890@s.whatsapp.net",
+		body: "/laporan 11/2026",
+		isGroupMsg: false,
+		fromMe: false,
+	});
+	assert.deepEqual(parseMonthYearArgs(["11/2026"]), { month: 11, year: 2026 });
+	assert.deepEqual(parseMonthYearArgs(["2026-04"]), { month: 4, year: 2026 });
+	assert.deepEqual(parseMonthYearArgs(["9", "2026"]), { month: 9, year: 2026 });
+	assert.equal(
+		resolveWorkerOpenWaWebhookUrl("https://absensi.example.com"),
+		"https://absensi.example.com/api/webhooks/openwa",
+	);
+	assert.equal(
+		resolveWorkerOpenWaWebhookUrl("http://absensi:8888/webhooks/openwa"),
+		"http://absensi:8888/webhooks/openwa",
+	);
+});
+
+test("shift-aware WA reminder windows trigger per shift schedule instead of single global time", () => {
+	// Shift Pagi 07:00-14:00 (tol 15m, maxOut 16:00) with global 08:00 / 16:30
+	assert.deepEqual(computeShiftClockInReminderWindow(shiftPagi, "08:00"), {
+		triggerMinutes: 8 * 60,
+		cutoffMinutes: 14 * 60,
+	});
+	assert.deepEqual(computeShiftClockOutReminderWindow(shiftPagi, "16:30"), {
+		triggerMinutes: 14 * 60 + 15,
+		cutoffMinutes: 16 * 60,
+	});
+
+	// Shift Siang 14:00-21:00 (tol 15m, maxOut 23:00) must NOT fire at 08:00 or 16:30
+	assert.deepEqual(computeShiftClockInReminderWindow(shiftSiang, "08:00"), {
+		triggerMinutes: 14 * 60 + 15,
+		cutoffMinutes: 21 * 60,
+	});
+	assert.deepEqual(computeShiftClockOutReminderWindow(shiftSiang, "16:30"), {
+		triggerMinutes: 21 * 60 + 15,
+		cutoffMinutes: 23 * 60,
+	});
+});
+
+test("evaluateScanForAlert aligns real-time WA check-in/out alerts with shift schedule and laporan", () => {
+	// Afternoon checkout where fingerprint machine sent rawType = "IN"
+	const checkout = evaluateScanForAlert({
+		scanTimestamp: wibAt("2026-04-06", "14:05"),
+		rawType: "IN",
+		rawStatus: "ABSENT",
+		dayLogs: [
+			{ id: 1, timestamp: wibAt("2026-04-06", "07:05"), type: "IN" },
+			{ id: 2, timestamp: wibAt("2026-04-06", "14:05"), type: "IN" },
+		],
+		candidateShifts: [shiftPagi],
+		holidayName: null,
+	});
+	assert.equal(checkout.effectiveType, "OUT");
+	assert.equal(checkout.statusCode, "PRESENT");
+	assert.equal(checkout.shiftName, "Shift Pagi");
+
+	// Late check-in: 07:25 with 07:00 start + 15m tolerance = 10 min late
+	const lateIn = evaluateScanForAlert({
+		scanTimestamp: wibAt("2026-04-06", "07:25"),
+		rawType: "IN",
+		rawStatus: "LATE",
+		dayLogs: [{ id: 3, timestamp: wibAt("2026-04-06", "07:25"), type: "IN" }],
+		candidateShifts: [shiftPagi],
+		holidayName: null,
+	});
+	assert.equal(lateIn.effectiveType, "IN");
+	assert.equal(lateIn.statusCode, "LATE");
+	assert.equal(lateIn.lateMinutes, 10);
+
+	// Early check-out: 13:30 with 14:00 end - 15m tolerance = 15 min early
+	const earlyOut = evaluateScanForAlert({
+		scanTimestamp: wibAt("2026-04-06", "13:30"),
+		rawType: "IN",
+		rawStatus: "ABSENT",
+		dayLogs: [
+			{ id: 4, timestamp: wibAt("2026-04-06", "07:00"), type: "IN" },
+			{ id: 5, timestamp: wibAt("2026-04-06", "13:30"), type: "IN" },
+		],
+		candidateShifts: [shiftPagi],
+		holidayName: null,
+	});
+	assert.equal(earlyOut.effectiveType, "OUT");
+	assert.equal(earlyOut.statusCode, "EARLY_OUT");
+	assert.equal(earlyOut.earlyOutMinutes, 15);
+
+	// Out-of-window scan is never labeled "Tepat Waktu"
+	const outOfWindow = evaluateScanForAlert({
+		scanTimestamp: wibAt("2026-04-06", "04:30"),
+		rawType: "IN",
+		rawStatus: "ABSENT",
+		dayLogs: [],
+		candidateShifts: [shiftPagi],
+		holidayName: null,
+	});
+	assert.equal(outOfWindow.statusCode, "OUT_OF_WINDOW");
+
+	// Holiday scan
+	const holidayScan = evaluateScanForAlert({
+		scanTimestamp: wibAt("2026-04-06", "08:00"),
+		rawType: "IN",
+		rawStatus: "PRESENT",
+		dayLogs: [],
+		candidateShifts: [shiftPagi],
+		holidayName: "Hari Libur Nasional",
+	});
+	assert.equal(holidayScan.statusCode, "HOLIDAY");
+});
+
+test("buildDailyReportSummary aligns WA dashboard and auto-report with shift schedule, leaves, and holidays", () => {
+	const summary = buildDailyReportSummary({
+		dateStr: "2026-04-06", // Monday
+		holidayName: null,
+		employees: [
+			{ id: 1, shiftIds: [1] }, // On time IN + OUT (machine sent both IN)
+			{ id: 2, shiftIds: [1] }, // Late IN, missing OUT
+			{ id: 3, shiftIds: [1] }, // Approved leave
+			{ id: 4, shiftIds: [1] }, // Absent
+			{ id: 5, shiftIds: [] }, // Off schedule
+		],
+		assignments: [],
+		allShifts: [shiftPagi],
+		todayLogs: [
+			{
+				id: 1,
+				employeeId: 1,
+				timestamp: wibAt("2026-04-06", "07:05"),
+				type: "IN",
+			},
+			{
+				id: 2,
+				employeeId: 1,
+				timestamp: wibAt("2026-04-06", "14:05"),
+				type: "IN",
+			},
+			{
+				id: 3,
+				employeeId: 2,
+				timestamp: wibAt("2026-04-06", "07:30"),
+				type: "IN",
+			},
+		],
+		approvedLeaves: [
+			{
+				employeeId: 3,
+				type: "ANNUAL",
+				startDate: "2026-04-06",
+				endDate: "2026-04-06",
+				status: "APPROVED",
+			},
+		],
+	});
+	assert.equal(summary.scheduled, 4);
+	assert.equal(summary.offSchedule, 1);
+	assert.equal(summary.present, 2);
+	assert.equal(summary.onTime, 1);
+	assert.equal(summary.late, 1);
+	assert.equal(summary.missingClockOut, 1);
+	assert.equal(summary.leave, 1);
+	assert.equal(summary.absent, 1);
+
+	const holidaySummary = buildDailyReportSummary({
+		dateStr: "2026-04-06",
+		holidayName: "Cuti Bersama",
+		employees: [{ id: 1, shiftIds: [1] }],
+		assignments: [],
+		allShifts: [shiftPagi],
+		todayLogs: [],
+		approvedLeaves: [],
+	});
+	assert.equal(holidaySummary.scheduled, 0);
+	assert.equal(holidaySummary.absent, 0);
+});
+
+test("buildEmployeeMonthlyRecap matches Laporan calculations and penalty breakdown", () => {
+	// April 2026: Mon Apr 6 (late + early out), Tue Apr 7 (1x scan = missed),
+	// Wed Apr 8 (approved leave), Thu Apr 9 (absent), Fri Apr 10 (today: 1x scan excluded from missed)
+	const recap = buildEmployeeMonthlyRecap({
+		employeeId: 1,
+		employeeShiftIds: [1],
+		assignments: [],
+		allShifts: [shiftPagi],
+		logs: [
+			{ id: 1, timestamp: wibAt("2026-04-06", "07:25"), type: "IN" }, // 10m late
+			{ id: 2, timestamp: wibAt("2026-04-06", "13:35"), type: "IN" }, // 10m early out (raw IN!)
+			{ id: 3, timestamp: wibAt("2026-04-07", "07:05"), type: "IN" }, // finalized single scan -> missed=1
+			{ id: 4, timestamp: wibAt("2026-04-10", "07:05"), type: "IN" }, // today single scan -> excluded from missed
+		],
+		holidays: new Set(["2026-04-03"]),
+		approvedLeaves: [
+			{
+				employeeId: 1,
+				type: "ANNUAL",
+				startDate: "2026-04-08",
+				endDate: "2026-04-08",
+				status: "APPROVED",
+			},
+		],
+		year: 2026,
+		month: 4,
+		todayStr: "2026-04-10",
+	});
+
+	assert.equal(recap.totalPresent, 3);
+	assert.equal(recap.totalLate, 1);
+	assert.equal(recap.totalLateMinutesSum, 10);
+	assert.equal(recap.totalEarlyOut, 1);
+	assert.equal(recap.totalEarlyOutMinutesSum, 10);
+	assert.equal(recap.totalLeave, 1);
+	// Apr 1, 2 (Apr 3 holiday), Apr 9 = 3 absent finalized workdays
+	assert.equal(recap.totalAbsent, 3);
+	assert.equal(recap.penalty.missed, 1);
+	assert.equal(recap.penalty.penaltyPunch, 0);
+	assert.equal(recap.penalty.total, 4); // 3 absent + 1 leave
 });

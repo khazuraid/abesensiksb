@@ -1,6 +1,20 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import * as schema from "@adms/database";
 import { and, between, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import {
+	buildDailyReportSummary,
+	buildEmployeeMonthlyRecap,
+	evaluateRecapDay,
+	evaluateScanForAlert,
+	formatIndonesianStatus,
+	formatWorkDaysId,
+	getCandidateShiftsForDate,
+	selectBestShiftForDay,
+	wibDateStr,
+	wibDayRange,
+	wibMonthRange,
+	wibTimeStr,
+} from "./attendance-rules.js";
 
 type Db = typeof schema.db;
 type Logger = Pick<Console, "error" | "info" | "warn">;
@@ -27,6 +41,7 @@ export interface OpenWaSettings {
 	sessionId: string;
 	apiKey: string;
 	webhookSecret: string;
+	webhookUrl: string;
 	groupId: string;
 	notifyAttendanceGroup: boolean;
 	notifyAttendanceEmployee: boolean;
@@ -55,6 +70,7 @@ const OPENWA_SETTING_KEYS = [
 	"OPENWA_SESSION_ID",
 	"OPENWA_API_KEY",
 	"OPENWA_WEBHOOK_SECRET",
+	"OPENWA_WEBHOOK_URL",
 	"OPENWA_GROUP_ID",
 	"OPENWA_NOTIFY_ATTENDANCE_GROUP",
 	"OPENWA_NOTIFY_ATTENDANCE_EMPLOYEE",
@@ -165,7 +181,10 @@ export function pickGreeting(
 }
 
 export function normalizeWhatsappNumber(raw: string): string {
-	const cleaned = raw.trim().replace(/@[a-z.]+$/i, "");
+	const cleaned = raw
+		.trim()
+		.replace(/@[a-z.]+$/i, "")
+		.replace(/:.*$/, "");
 	const digits = cleaned.replace(/\D+/g, "");
 	if (!digits) return "";
 	if (digits.startsWith("0")) return `62${digits.slice(1)}`;
@@ -176,11 +195,33 @@ export function normalizeWhatsappNumber(raw: string): string {
 export function formatWhatsAppChatId(raw: string): string {
 	const trimmed = raw.trim();
 	if (!trimmed) return "";
-	if (trimmed.endsWith("@g.us") || trimmed.endsWith("@c.us")) {
+	if (
+		trimmed.endsWith("@g.us") ||
+		trimmed.endsWith("@c.us") ||
+		trimmed.endsWith("@lid")
+	) {
 		return trimmed;
 	}
 	const digits = normalizeWhatsappNumber(trimmed);
 	return digits ? `${digits}@c.us` : "";
+}
+
+export function resolveWorkerOpenWaWebhookUrl(raw: string): string {
+	const trimmed = raw.trim();
+	if (!trimmed) return "";
+	try {
+		const parsed = new URL(trimmed);
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+			return "";
+		}
+		const cleanPath = parsed.pathname.replace(/\/+$/, "");
+		if (!cleanPath || cleanPath === "/") {
+			return `${parsed.origin}/api/webhooks/openwa`;
+		}
+		return `${parsed.origin}${cleanPath}${parsed.search}`;
+	} catch {
+		return "";
+	}
 }
 
 export function normalizeOpenWaBaseUrl(
@@ -235,6 +276,56 @@ export function verifyOpenWaHmacSignature(
 	return timingSafeEqual(a, b);
 }
 
+const INCOMING_MESSAGE_EVENTS = new Set([
+	"message.received",
+	"message",
+	"message.any",
+	"messages.upsert",
+	"onMessage",
+	"onAnyMessage",
+]);
+
+function extractMessageObject(
+	payload: unknown,
+): Record<string, unknown> | null {
+	if (!payload || typeof payload !== "object") return null;
+	const root = payload as Record<string, unknown>;
+	if (root.data && typeof root.data === "object") {
+		const data = root.data as Record<string, unknown>;
+		if (data.message && typeof data.message === "object") {
+			const nested = data.message as Record<string, unknown>;
+			if (
+				typeof nested.from === "string" ||
+				typeof nested.chatId === "string" ||
+				typeof nested.body === "string" ||
+				typeof nested.text === "string"
+			) {
+				return { ...data, ...nested };
+			}
+		}
+		return data;
+	}
+	if (root.payload && typeof root.payload === "object") {
+		return root.payload as Record<string, unknown>;
+	}
+	return root;
+}
+
+export function extractOpenWaMessageId(payload: unknown): string | null {
+	const data = extractMessageObject(payload);
+	if (!data) return null;
+	const keyObj =
+		data.key && typeof data.key === "object"
+			? (data.key as Record<string, unknown>)
+			: null;
+	const id =
+		(typeof data.messageId === "string" && data.messageId) ||
+		(typeof data.id === "string" && data.id) ||
+		(typeof keyObj?.id === "string" && keyObj.id) ||
+		"";
+	return id.trim() || null;
+}
+
 export function parseOpenWaIncomingEvent(
 	payload: unknown,
 ): OpenWaIncomingMessage | null {
@@ -242,72 +333,120 @@ export function parseOpenWaIncomingEvent(
 	const root = payload as Record<string, unknown>;
 	const event =
 		typeof root.event === "string" ? root.event : "message.received";
-	if (
-		event !== "message.received" &&
-		event !== "onMessage" &&
-		event !== "onAnyMessage"
-	) {
+	if (!INCOMING_MESSAGE_EVENTS.has(event)) {
 		return null;
 	}
-	const data = (
-		root.data && typeof root.data === "object" ? root.data : root
-	) as Record<string, unknown>;
+	const data = extractMessageObject(payload);
+	if (!data) return null;
+
+	const msgObj =
+		data.message && typeof data.message === "object"
+			? (data.message as Record<string, unknown>)
+			: null;
+	const extTextObj =
+		msgObj?.extendedTextMessage &&
+		typeof msgObj.extendedTextMessage === "object"
+			? (msgObj.extendedTextMessage as Record<string, unknown>)
+			: null;
 	const body =
-		typeof data.body === "string"
-			? data.body
-			: typeof data.text === "string"
-				? data.text
-				: "";
-	const from = typeof data.from === "string" ? data.from : "";
-	const chatId = typeof data.chatId === "string" ? data.chatId : from;
+		(typeof data.body === "string" && data.body) ||
+		(typeof data.text === "string" && data.text) ||
+		(typeof data.content === "string" && data.content) ||
+		(typeof data.caption === "string" && data.caption) ||
+		(typeof data.conversation === "string" && data.conversation) ||
+		(typeof msgObj?.conversation === "string" && msgObj.conversation) ||
+		(typeof extTextObj?.text === "string" && extTextObj.text) ||
+		"";
+
+	const keyObj =
+		data.key && typeof data.key === "object"
+			? (data.key as Record<string, unknown>)
+			: null;
+	const from =
+		(typeof data.from === "string" && data.from) ||
+		(typeof keyObj?.remoteJid === "string" && keyObj.remoteJid) ||
+		"";
+	const chatId =
+		(typeof data.chatId === "string" && data.chatId) ||
+		(typeof data.remoteJid === "string" && data.remoteJid) ||
+		from;
 	const senderObj =
 		data.sender && typeof data.sender === "object"
 			? (data.sender as Record<string, unknown>)
 			: null;
 	const senderId =
 		(typeof senderObj?.id === "string" ? senderObj.id : "") ||
+		(typeof senderObj?.phone === "string" ? senderObj.phone : "") ||
+		(typeof data.senderPhone === "string" ? data.senderPhone : "") ||
 		(typeof data.author === "string" ? data.author : "") ||
+		(typeof data.participant === "string" ? data.participant : "") ||
+		(typeof keyObj?.participant === "string" ? keyObj.participant : "") ||
 		from;
 	const isGroupMsg =
 		Boolean(data.isGroupMsg) ||
+		Boolean(data.isGroup) ||
 		chatId.endsWith("@g.us") ||
 		from.endsWith("@g.us");
-	const fromMe = Boolean(data.fromMe);
+	const fromMe =
+		Boolean(data.fromMe) || Boolean(data.isFromMe) || Boolean(keyObj?.fromMe);
 	if (!chatId || !body.trim()) return null;
 	return { from, chatId, senderId, body: body.trim(), isGroupMsg, fromMe };
 }
 
-function wibDateStr(now = new Date()): string {
-	return new Intl.DateTimeFormat("en-CA", {
-		timeZone: "Asia/Jakarta",
-	}).format(now);
-}
+const MONTH_NAMES_ID = [
+	"Januari",
+	"Februari",
+	"Maret",
+	"April",
+	"Mei",
+	"Juni",
+	"Juli",
+	"Agustus",
+	"September",
+	"Oktober",
+	"November",
+	"Desember",
+] as const;
 
-function wibDayRange(now = new Date()) {
-	const dateStr = wibDateStr(now);
-	const start = new Date(`${dateStr}T00:00:00+07:00`);
-	return { dateStr, start, end: new Date(start.getTime() + 86_400_000 - 1) };
-}
+export function parseMonthYearArgs(
+	args: string[],
+	now = new Date(),
+): { month: number; year: number } {
+	const todayParts = wibDateStr(now).split("-").map(Number);
+	const defaultYear = todayParts[0] ?? 2026;
+	const defaultMonth = todayParts[1] ?? 1;
+	if (!args.length) return { month: defaultMonth, year: defaultYear };
 
-function wibMonthRange(now = new Date()) {
-	const dateStr = wibDateStr(now);
-	const [y = 2026, m = 1] = dateStr.split("-").map(Number);
-	const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
-	const mm = String(m).padStart(2, "0");
-	const dd = String(daysInMonth).padStart(2, "0");
-	return {
-		start: new Date(`${y}-${mm}-01T00:00:00+07:00`),
-		end: new Date(`${y}-${mm}-${dd}T23:59:59.999+07:00`),
-	};
-}
-
-function formatWibTime(date: Date): string {
-	return new Intl.DateTimeFormat("id-ID", {
-		timeZone: "Asia/Jakarta",
-		hour: "2-digit",
-		minute: "2-digit",
-		hour12: false,
-	}).format(date);
+	const joined = args.join(" ").trim();
+	const slashMatch = joined.match(/^(\d{1,2})[-/](\d{4})$/);
+	if (slashMatch) {
+		const m = Number(slashMatch[1]);
+		const y = Number(slashMatch[2]);
+		if (m >= 1 && m <= 12 && y >= 2020 && y <= 2100) {
+			return { month: m, year: y };
+		}
+	}
+	const isoMatch = joined.match(/^(\d{4})[-/](\d{1,2})$/);
+	if (isoMatch) {
+		const y = Number(isoMatch[1]);
+		const m = Number(isoMatch[2]);
+		if (m >= 1 && m <= 12 && y >= 2020 && y <= 2100) {
+			return { month: m, year: y };
+		}
+	}
+	const m = Number(args[0]);
+	const y = args[1] ? Number(args[1]) : defaultYear;
+	if (
+		Number.isInteger(m) &&
+		m >= 1 &&
+		m <= 12 &&
+		Number.isInteger(y) &&
+		y >= 2020 &&
+		y <= 2100
+	) {
+		return { month: m, year: y };
+	}
+	return { month: defaultMonth, year: defaultYear };
 }
 
 export class OpenWaClient {
@@ -317,6 +456,7 @@ export class OpenWaClient {
 		sessionId: "",
 		apiKey: "",
 		webhookSecret: "",
+		webhookUrl: "",
 		groupId: "",
 		notifyAttendanceGroup: true,
 		notifyAttendanceEmployee: true,
@@ -347,6 +487,7 @@ export class OpenWaClient {
 	private resolvedGatewayMode: "gateway" | "legacy" | null = null;
 	private autoSessionId = "";
 	private lastSessionLookup = 0;
+	private lastWebhookSyncSignature = "";
 	private gatewayPresenceSupported = true;
 	private sendChain: Promise<unknown> = Promise.resolve();
 	private hourlySentTimestamps: number[] = [];
@@ -357,6 +498,7 @@ export class OpenWaClient {
 	private invalidTargets = new Map<string, number>();
 	private verifiedTargets = new Map<string, number>();
 	private lastSentPerRecipient = new Map<string, number>();
+	private processedWebhookIds = new Map<string, number>();
 
 	constructor(
 		private db: Db,
@@ -435,6 +577,13 @@ export class OpenWaClient {
 				process.env.OPENWA_WEBHOOK_SECRET ||
 				""
 			).trim(),
+			webhookUrl: resolveWorkerOpenWaWebhookUrl(
+				map.OPENWA_WEBHOOK_URL ||
+					process.env.OPENWA_WEBHOOK_URL ||
+					process.env.WEB_PUBLIC_URL ||
+					process.env.NEXT_PUBLIC_APP_URL ||
+					"",
+			),
 			groupId: (
 				map.OPENWA_GROUP_ID ||
 				process.env.OPENWA_GROUP_ID ||
@@ -480,6 +629,107 @@ export class OpenWaClient {
 			},
 		};
 		return this.config;
+	}
+
+	async ensureWebhookRegistered(force = false): Promise<boolean> {
+		const cfg = await this.refreshSettings(force);
+		if (!cfg.enabled || !cfg.apiUrl || !cfg.webhookUrl) return false;
+		const transport = await this.resolveTransport(cfg);
+		if (transport.mode !== "gateway" || !transport.sessionId) return false;
+
+		const signature = `${cfg.apiUrl}|${transport.sessionId}|${cfg.webhookUrl}|${cfg.webhookSecret}`;
+		if (!force && this.lastWebhookSyncSignature === signature) return true;
+
+		const baseEndpoint = `${cfg.apiUrl}/api/sessions/${encodeURIComponent(transport.sessionId)}/webhooks`;
+		try {
+			const listRes = await fetch(baseEndpoint, {
+				method: "GET",
+				headers: this.buildHeaders(cfg, false),
+				signal: AbortSignal.timeout(10_000),
+			});
+			if (listRes.status === 404 || !listRes.ok) return false;
+			const listJson = (await listRes.json().catch(() => null)) as unknown;
+			const rawList = Array.isArray(listJson)
+				? listJson
+				: listJson && typeof listJson === "object"
+					? Array.isArray((listJson as { data?: unknown }).data)
+						? (listJson as { data: unknown[] }).data
+						: Array.isArray((listJson as { webhooks?: unknown }).webhooks)
+							? (listJson as { webhooks: unknown[] }).webhooks
+							: []
+					: [];
+			const webhooks = rawList
+				.filter((item): item is Record<string, unknown> =>
+					Boolean(item && typeof item === "object"),
+				)
+				.map((row) => ({
+					id:
+						(typeof row.id === "string" && row.id) ||
+						(typeof row.webhookId === "string" && row.webhookId) ||
+						"",
+					url: typeof row.url === "string" ? row.url.trim() : "",
+					active: row.isActive !== false && row.active !== false,
+				}))
+				.filter((w) => Boolean(w.id && w.url));
+
+			const norm = (u: string) => u.trim().replace(/\/+$/, "");
+			const existing = webhooks.find(
+				(w) => norm(w.url) === norm(cfg.webhookUrl),
+			);
+			const payload = {
+				url: cfg.webhookUrl,
+				events: ["message.received"],
+				...(cfg.webhookSecret ? { secret: cfg.webhookSecret } : {}),
+			};
+
+			if (existing) {
+				if (existing.active && !force && !cfg.webhookSecret) {
+					this.lastWebhookSyncSignature = signature;
+					return true;
+				}
+				const updateUrl = `${baseEndpoint}/${encodeURIComponent(existing.id)}`;
+				let res = await fetch(updateUrl, {
+					method: "PUT",
+					headers: this.buildHeaders(cfg, true),
+					body: JSON.stringify(payload),
+					signal: AbortSignal.timeout(10_000),
+				});
+				if (res.status === 404 || res.status === 405) {
+					res = await fetch(updateUrl, {
+						method: "PATCH",
+						headers: this.buildHeaders(cfg, true),
+						body: JSON.stringify(payload),
+						signal: AbortSignal.timeout(10_000),
+					});
+				}
+				if (res.ok) {
+					this.lastWebhookSyncSignature = signature;
+					this.logger.info(
+						`OpenWA webhook auto-synced (updated): ${cfg.webhookUrl}`,
+					);
+					return true;
+				}
+				return false;
+			}
+
+			const createRes = await fetch(baseEndpoint, {
+				method: "POST",
+				headers: this.buildHeaders(cfg, true),
+				body: JSON.stringify(payload),
+				signal: AbortSignal.timeout(10_000),
+			});
+			if (createRes.ok) {
+				this.lastWebhookSyncSignature = signature;
+				this.logger.info(`OpenWA webhook auto-registered: ${cfg.webhookUrl}`);
+				return true;
+			}
+			return false;
+		} catch (error) {
+			this.logger.warn(
+				`OpenWA auto webhook sync skipped: ${(error as Error).message}`,
+			);
+			return false;
+		}
 	}
 
 	getSettings(): OpenWaSettings {
@@ -728,6 +978,7 @@ export class OpenWaClient {
 			bypassAntiBan?: boolean;
 			respectQuietHours?: boolean;
 			respectRecipientCooldown?: boolean;
+			isReply?: boolean;
 		} = {},
 	): Promise<boolean> {
 		const cfg = await this.refreshSettings(false);
@@ -753,63 +1004,71 @@ export class OpenWaClient {
 
 		const useAntiBan = cfg.antiBan.enabled && !options.bypassAntiBan;
 		if (useAntiBan) {
-			if (options.respectQuietHours && chatId.endsWith("@c.us")) {
-				const currentHhmm = formatWibTime(new Date(now));
+			if (options.isReply) {
+				// Direct reply to an incoming user message: never block on quiet hours or long batch pauses
+				if (cfg.antiBan.simulateTyping) {
+					await this.setTypingPresence(cfg, transport, chatId, true);
+					await this.sleep(600 + Math.floor(Math.random() * 500));
+				}
+			} else {
+				if (options.respectQuietHours && chatId.endsWith("@c.us")) {
+					const currentHhmm = wibTimeStr(new Date(now));
+					if (
+						isWithinQuietHours(
+							currentHhmm,
+							cfg.antiBan.quietStart,
+							cfg.antiBan.quietEnd,
+						)
+					) {
+						this.logger.info(
+							`OpenWA quiet hours (${cfg.antiBan.quietStart}-${cfg.antiBan.quietEnd} WIB): skipped automated personal message to ${chatId}`,
+						);
+						return false;
+					}
+				}
+
 				if (
-					isWithinQuietHours(
-						currentHhmm,
-						cfg.antiBan.quietStart,
-						cfg.antiBan.quietEnd,
-					)
+					options.respectRecipientCooldown &&
+					cfg.antiBan.recipientCooldownSec > 0 &&
+					chatId.endsWith("@c.us")
 				) {
-					this.logger.info(
-						`OpenWA quiet hours (${cfg.antiBan.quietStart}-${cfg.antiBan.quietEnd} WIB): skipped automated personal message to ${chatId}`,
+					const lastSent = this.lastSentPerRecipient.get(chatId) ?? 0;
+					if (now - lastSent < cfg.antiBan.recipientCooldownSec * 1000) {
+						this.logger.info(
+							`OpenWA recipient cooldown (${cfg.antiBan.recipientCooldownSec}s) active for ${chatId}; skipped duplicate send`,
+						);
+						return false;
+					}
+				}
+
+				this.pruneQuotaWindows(now);
+				if (this.hourlySentTimestamps.length >= cfg.antiBan.maxPerHour) {
+					this.logger.warn(
+						`OpenWA anti-ban hourly quota reached (${cfg.antiBan.maxPerHour}/jam); skipped send to ${chatId}`,
 					);
 					return false;
 				}
-			}
-
-			if (
-				options.respectRecipientCooldown &&
-				cfg.antiBan.recipientCooldownSec > 0 &&
-				chatId.endsWith("@c.us")
-			) {
-				const lastSent = this.lastSentPerRecipient.get(chatId) ?? 0;
-				if (now - lastSent < cfg.antiBan.recipientCooldownSec * 1000) {
-					this.logger.info(
-						`OpenWA recipient cooldown (${cfg.antiBan.recipientCooldownSec}s) active for ${chatId}; skipped duplicate send`,
+				if (this.dailySentTimestamps.length >= cfg.antiBan.maxPerDay) {
+					this.logger.warn(
+						`OpenWA anti-ban daily quota reached (${cfg.antiBan.maxPerDay}/hari); skipped send to ${chatId}`,
 					);
 					return false;
 				}
-			}
 
-			this.pruneQuotaWindows(now);
-			if (this.hourlySentTimestamps.length >= cfg.antiBan.maxPerHour) {
-				this.logger.warn(
-					`OpenWA anti-ban hourly quota reached (${cfg.antiBan.maxPerHour}/jam); skipped send to ${chatId}`,
+				const registered = await this.ensureNumberRegistered(
+					cfg,
+					transport,
+					chatId,
 				);
-				return false;
-			}
-			if (this.dailySentTimestamps.length >= cfg.antiBan.maxPerDay) {
-				this.logger.warn(
-					`OpenWA anti-ban daily quota reached (${cfg.antiBan.maxPerDay}/hari); skipped send to ${chatId}`,
-				);
-				return false;
-			}
+				if (!registered) return false;
 
-			const registered = await this.ensureNumberRegistered(
-				cfg,
-				transport,
-				chatId,
-			);
-			if (!registered) return false;
+				const delayMs = computeAntiBanDelayMs(cfg.antiBan, this.batchCounter);
+				await this.sleep(delayMs);
 
-			const delayMs = computeAntiBanDelayMs(cfg.antiBan, this.batchCounter);
-			await this.sleep(delayMs);
-
-			if (cfg.antiBan.simulateTyping) {
-				await this.setTypingPresence(cfg, transport, chatId, true);
-				await this.sleep(computeTypingDurationMs(content.length));
+				if (cfg.antiBan.simulateTyping) {
+					await this.setTypingPresence(cfg, transport, chatId, true);
+					await this.sleep(computeTypingDurationMs(content.length));
+				}
 			}
 		}
 
@@ -876,10 +1135,14 @@ export class OpenWaClient {
 			bypassAntiBan?: boolean;
 			respectQuietHours?: boolean;
 			respectRecipientCooldown?: boolean;
+			isReply?: boolean;
 		} = {},
 	): Promise<boolean> {
 		const chatId = formatWhatsAppChatId(to);
 		if (!chatId) return false;
+		if (options.isReply) {
+			return this.executeSendText(chatId, content, options);
+		}
 		const task = this.sendChain.then(
 			() => this.executeSendText(chatId, content, options),
 			() => this.executeSendText(chatId, content, options),
@@ -894,7 +1157,111 @@ export class OpenWaClient {
 		return this.sendText(cfg.groupId, message);
 	}
 
+	private async resolveScheduleAlertForScan(data: {
+		employeeId?: number;
+		timestamp?: Date | string;
+		type: "IN" | "OUT";
+		status: string;
+	}) {
+		if (!data.employeeId || !data.timestamp) {
+			const fallbackStatusLabel =
+				data.status === "LATE"
+					? "⚠️ Terlambat"
+					: data.status === "EARLY_OUT"
+						? "⚠️ Pulang Cepat"
+						: data.status === "ABSENT"
+							? "⚠️ Di Luar Rentang Jam Shift"
+							: "Tepat Waktu";
+			return {
+				effectiveType: data.type,
+				statusLabel: fallbackStatusLabel,
+				shiftName: null as string | null,
+				shiftWindow: null as string | null,
+			};
+		}
+		const scanDate =
+			data.timestamp instanceof Date
+				? data.timestamp
+				: new Date(data.timestamp);
+		const { dateStr, start, end } = wibDayRange(scanDate);
+		try {
+			const [[emp], allShifts, assignments, dayLogs, [holiday]] =
+				await Promise.all([
+					this.db
+						.select({ shiftIds: schema.employees.shiftIds })
+						.from(schema.employees)
+						.where(eq(schema.employees.id, data.employeeId))
+						.limit(1),
+					this.db
+						.select()
+						.from(schema.shifts)
+						.where(eq(schema.shifts.isActive, true)),
+					this.db
+						.select()
+						.from(schema.employeeShiftAssignments)
+						.where(
+							eq(schema.employeeShiftAssignments.employeeId, data.employeeId),
+						),
+					this.db
+						.select({
+							id: schema.attendanceLogs.id,
+							employeeId: schema.attendanceLogs.employeeId,
+							timestamp: schema.attendanceLogs.timestamp,
+							type: schema.attendanceLogs.type,
+							status: schema.attendanceLogs.status,
+						})
+						.from(schema.attendanceLogs)
+						.where(
+							and(
+								eq(schema.attendanceLogs.employeeId, data.employeeId),
+								between(schema.attendanceLogs.timestamp, start, end),
+							),
+						),
+					this.db
+						.select({ name: schema.holidays.name })
+						.from(schema.holidays)
+						.where(eq(schema.holidays.date, dateStr))
+						.limit(1),
+				]);
+
+			const candidateShifts = getCandidateShiftsForDate(
+				data.employeeId,
+				emp?.shiftIds ?? [],
+				assignments,
+				allShifts,
+				dateStr,
+			);
+			return evaluateScanForAlert({
+				scanTimestamp: scanDate,
+				rawType: data.type,
+				rawStatus: data.status,
+				dayLogs,
+				candidateShifts,
+				holidayName: holiday?.name ?? null,
+			});
+		} catch (error) {
+			this.logger.warn(
+				`OpenWA schedule alert lookup failed: ${(error as Error).message}`,
+			);
+			return {
+				effectiveType: data.type,
+				statusLabel:
+					data.status === "LATE"
+						? "⚠️ Terlambat"
+						: data.status === "EARLY_OUT"
+							? "⚠️ Pulang Cepat"
+							: data.status === "ABSENT"
+								? "⚠️ Di Luar Rentang Jam Shift"
+								: "Tepat Waktu",
+				shiftName: null as string | null,
+				shiftWindow: null as string | null,
+			};
+		}
+	}
+
 	async sendAttendanceAlert(data: {
+		employeeId?: number;
+		timestamp?: Date | string;
 		name: string;
 		time: string;
 		type: "IN" | "OUT";
@@ -904,19 +1271,17 @@ export class OpenWaClient {
 	}): Promise<void> {
 		const cfg = await this.refreshSettings(false);
 		if (!cfg.enabled) return;
-		const icon = data.type === "IN" ? "✅" : "🚪";
-		const typeLabel = data.type === "IN" ? "Masuk" : "Keluar";
-		const statusLabel =
-			data.status === "LATE"
-				? "⚠️ Terlambat"
-				: data.status === "EARLY_OUT"
-					? "⚠️ Pulang Cepat"
-					: "Tepat Waktu";
+		const resolved = await this.resolveScheduleAlertForScan(data);
+		const icon = resolved.effectiveType === "IN" ? "✅" : "🚪";
+		const typeLabel = resolved.effectiveType === "IN" ? "Masuk" : "Pulang";
+		const shiftLine = resolved.shiftName
+			? `\n📅 Shift: *${resolved.shiftName}* (${resolved.shiftWindow})`
+			: "";
 
 		if (cfg.notifyAttendanceGroup && cfg.groupId) {
 			await this.sendText(
 				cfg.groupId,
-				`${icon} *Absensi Baru*\n━━━━━━━━━━━━━━━━━━━━\n👤 *${data.name}*\n🕒 ${data.time}\n🏷️ ${typeLabel} (${statusLabel})\n📍 ${data.device}`,
+				`${icon} *Absensi Baru*\n━━━━━━━━━━━━━━━━━━━━\n👤 *${data.name}*\n🕒 ${data.time}${shiftLine}\n🏷️ ${typeLabel} (${resolved.statusLabel})\n📍 ${data.device}`,
 			);
 		}
 
@@ -924,7 +1289,7 @@ export class OpenWaClient {
 			try {
 				await this.sendText(
 					data.whatsappPhone,
-					`${icon} *Konfirmasi Presensi*\nHalo *${data.name}*,\nPresensi *${typeLabel}* Anda telah tercatat.\n\n🕒 Waktu: ${data.time}\n📌 Status: ${statusLabel}\n📍 Mesin: ${data.device}`,
+					`${icon} *Konfirmasi Presensi*\nHalo *${data.name}*,\nPresensi *${typeLabel}* Anda telah tercatat.\n\n🕒 Waktu: ${data.time}${shiftLine}\n📌 Status: ${resolved.statusLabel}\n📍 Mesin: ${data.device}`,
 					{ respectRecipientCooldown: true },
 				);
 			} catch (error) {
@@ -955,7 +1320,7 @@ export class OpenWaClient {
 			: "";
 		return this.sendText(
 			employee.whatsappPhone,
-			`⏰ *Pengingat Belum Absen Pagi/Masuk*\n${greeting} *${employee.name}*,\nAnda belum tercatat melakukan absensi masuk hari ini (${dateStr}).\n\n📅 Shift: *${shift.name}* (${shift.startTime.slice(0, 5)}–${shift.endTime.slice(0, 5)} WIB)\nSilakan segera melakukan presensi di mesin fingerprint, atau balas */izin <alasan>* jika berhalangan hadir.${refTag}`,
+			`⏰ *Pengingat Belum Absen Masuk*\n${greeting} *${employee.name}*,\nAnda belum tercatat melakukan absensi masuk hari ini (${dateStr}).\n\n📅 Shift: *${shift.name}* (${shift.startTime.slice(0, 5)}–${shift.endTime.slice(0, 5)} WIB)\nSilakan segera melakukan presensi di mesin fingerprint, atau balas */izin <alasan>* jika berhalangan hadir.${refTag}`,
 			{ respectQuietHours: true, respectRecipientCooldown: true },
 		);
 	}
@@ -964,6 +1329,12 @@ export class OpenWaClient {
 		employee: { name: string; whatsappPhone: string | null },
 		dateStr: string,
 		index = 0,
+		shift?: {
+			name: string;
+			startTime: string;
+			endTime: string;
+			maxOutTime?: string | null;
+		},
 	): Promise<boolean> {
 		const cfg = await this.refreshSettings(false);
 		if (!cfg.enabled || !cfg.notifyMissingClockOut || !employee.whatsappPhone) {
@@ -974,14 +1345,28 @@ export class OpenWaClient {
 			cfg.antiBan.messageVariation,
 			index,
 		);
+		const shiftInfo = shift
+			? `\n\n📅 Shift: *${shift.name}* (${shift.startTime.slice(0, 5)}–${shift.endTime.slice(0, 5)} WIB)${shift.maxOutTime ? `\n⏳ Batas absen pulang: *${shift.maxOutTime.slice(0, 5)} WIB*` : ""}`
+			: "";
 		const refTag = cfg.antiBan.messageVariation
 			? `\n\n_Ref: OUT-${dateStr.replace(/-/g, "")}-${index + 1}_`
 			: "";
 		return this.sendText(
 			employee.whatsappPhone,
-			`⚠️ *Pengingat Lupa Absen Pulang*\n${greeting} *${employee.name}*,\nSistem mendeteksi Anda sudah absen masuk tetapi belum tercatat absen pulang untuk hari ini (${dateStr}). Mohon segera lakukan presensi pulang atau hubungi HRD bila ada kendala.${refTag}`,
+			`⚠️ *Pengingat Lupa Absen Pulang*\n${greeting} *${employee.name}*,\nSistem mendeteksi Anda sudah absen masuk tetapi belum tercatat absen pulang untuk hari ini (${dateStr}).${shiftInfo}\nMohon segera lakukan presensi pulang atau hubungi HRD bila ada kendala.${refTag}`,
 			{ respectQuietHours: true, respectRecipientCooldown: true },
 		);
+	}
+
+	private isDuplicateWebhookMessage(messageId: string | null): boolean {
+		if (!messageId) return false;
+		const now = Date.now();
+		for (const [id, expiry] of this.processedWebhookIds) {
+			if (expiry <= now) this.processedWebhookIds.delete(id);
+		}
+		if (this.processedWebhookIds.has(messageId)) return true;
+		this.processedWebhookIds.set(messageId, now + 5 * 60_000);
+		return false;
 	}
 
 	async handleWebhook(payload: unknown): Promise<{ handled: boolean }> {
@@ -990,6 +1375,10 @@ export class OpenWaClient {
 		const msg = parseOpenWaIncomingEvent(payload);
 		if (!msg || msg.fromMe || msg.chatId === "status@broadcast") {
 			return { handled: false };
+		}
+		const messageId = extractOpenWaMessageId(payload);
+		if (this.isDuplicateWebhookMessage(messageId)) {
+			return { handled: true };
 		}
 
 		const [rawCmd = "", ...args] = msg.body.trim().split(/\s+/);
@@ -1002,7 +1391,8 @@ export class OpenWaClient {
 			case "halo":
 				await this.sendText(
 					msg.chatId,
-					`*🏢 Bot WhatsApp ADMS Presensi*\n━━━━━━━━━━━━━━━━━━━━\nPerintah yang tersedia:\n• */hariini* — Status absen Anda hari ini\n• */absenku* — Rekap kehadiran bulan ini\n• */izin <alasan>* — Ajukan izin hari ini\n• */dashboard* — Ringkasan hari ini (khusus grup admin)\n• */menu* — Tampilkan menu ini`,
+					`*🏢 Bot WhatsApp ADMS Presensi*\n━━━━━━━━━━━━━━━━━━━━\nPerintah yang tersedia:\n• */hariini* — Status absen & shift Anda hari ini\n• */jadwal* — Jadwal shift aktif Anda\n• */absenku* atau */laporan [bulan tahun]* — Rekap kehadiran & potongan bulan ini\n• */izin <alasan>* — Ajukan izin hari ini\n• */dashboard* — Ringkasan kehadiran hari ini (khusus grup admin)\n• */menu* — Tampilkan menu ini`,
+					{ isReply: true },
 				);
 				return { handled: true };
 			case "dashboard":
@@ -1011,8 +1401,15 @@ export class OpenWaClient {
 			case "hariini":
 				await this.handleTodayCommand(msg);
 				return { handled: true };
+			case "jadwal":
+			case "schedule":
+			case "shift":
+				await this.handleScheduleCommand(msg);
+				return { handled: true };
 			case "absenku":
-				await this.handleMyAttendanceCommand(msg);
+			case "laporan":
+			case "rekap":
+				await this.handleMyAttendanceCommand(msg, args);
 				return { handled: true };
 			case "izin":
 				await this.handleLeaveCommand(msg, args.join(" "));
@@ -1035,7 +1432,19 @@ export class OpenWaClient {
 				),
 			)
 			.limit(1);
-		return employee ?? null;
+		if (employee) return employee;
+		// Fallback for legacy unnormalized phone formats in DB (e.g. 0812... or +62 812...)
+		const candidates = await this.db
+			.select()
+			.from(schema.employees)
+			.where(eq(schema.employees.isActive, true));
+		return (
+			candidates.find(
+				(emp) =>
+					emp.whatsappPhone &&
+					normalizeWhatsappNumber(emp.whatsappPhone) === normalized,
+			) ?? null
+		);
 	}
 
 	private async handleDashboardCommand(chatId: string) {
@@ -1044,39 +1453,93 @@ export class OpenWaClient {
 			await this.sendText(
 				chatId,
 				"🔒 Perintah */dashboard* hanya tersedia di grup admin resmi.",
+				{ isReply: true },
 			);
 			return;
 		}
-		const { start, end } = wibDayRange();
-		const [employeesCount] = await this.db
-			.select({ count: sql<number>`count(*)` })
-			.from(schema.employees)
-			.where(eq(schema.employees.isActive, true));
-		const logs = await this.db
-			.select({
-				employeeId: schema.attendanceLogs.employeeId,
-				status: schema.attendanceLogs.status,
-				type: schema.attendanceLogs.type,
-			})
-			.from(schema.attendanceLogs)
-			.where(between(schema.attendanceLogs.timestamp, start, end));
-		const [online] = await this.db
-			.select({ count: sql<number>`count(*)` })
-			.from(schema.devices)
-			.where(eq(schema.devices.isOnline, true));
-		const [totalDevices] = await this.db
-			.select({ count: sql<number>`count(*)` })
-			.from(schema.devices);
-		const total = Number(employeesCount?.count ?? 0);
-		const present = new Set(logs.map((l) => l.employeeId)).size;
-		const late = new Set(
-			logs
-				.filter((l) => l.type === "IN" && l.status === "LATE")
-				.map((l) => l.employeeId),
-		).size;
+		const { dateStr, start, end } = wibDayRange();
+		const [
+			activeEmployees,
+			allShifts,
+			assignments,
+			todayLogs,
+			approvedLeaves,
+			[holiday],
+			[online],
+			[totalDevices],
+		] = await Promise.all([
+			this.db
+				.select({
+					id: schema.employees.id,
+					shiftIds: schema.employees.shiftIds,
+				})
+				.from(schema.employees)
+				.where(eq(schema.employees.isActive, true)),
+			this.db
+				.select()
+				.from(schema.shifts)
+				.where(eq(schema.shifts.isActive, true)),
+			this.db.select().from(schema.employeeShiftAssignments),
+			this.db
+				.select({
+					id: schema.attendanceLogs.id,
+					employeeId: schema.attendanceLogs.employeeId,
+					timestamp: schema.attendanceLogs.timestamp,
+					type: schema.attendanceLogs.type,
+					status: schema.attendanceLogs.status,
+				})
+				.from(schema.attendanceLogs)
+				.where(between(schema.attendanceLogs.timestamp, start, end)),
+			this.db
+				.select({
+					employeeId: schema.leaves.employeeId,
+					type: schema.leaves.type,
+					startDate: schema.leaves.startDate,
+					endDate: schema.leaves.endDate,
+					status: schema.leaves.status,
+				})
+				.from(schema.leaves)
+				.where(
+					and(
+						eq(schema.leaves.status, "APPROVED"),
+						lte(schema.leaves.startDate, dateStr),
+						gte(schema.leaves.endDate, dateStr),
+					),
+				),
+			this.db
+				.select({ name: schema.holidays.name })
+				.from(schema.holidays)
+				.where(eq(schema.holidays.date, dateStr))
+				.limit(1),
+			this.db
+				.select({ count: sql<number>`count(*)` })
+				.from(schema.devices)
+				.where(eq(schema.devices.isOnline, true)),
+			this.db.select({ count: sql<number>`count(*)` }).from(schema.devices),
+		]);
+
+		const summary = buildDailyReportSummary({
+			dateStr,
+			holidayName: holiday?.name ?? null,
+			employees: activeEmployees,
+			assignments,
+			allShifts,
+			todayLogs,
+			approvedLeaves,
+		});
+
+		const holidayLine = summary.holidayName
+			? `\n🗓️ Hari Libur: *${summary.holidayName}*`
+			: "";
+		const offLine =
+			summary.offSchedule > 0 && !summary.holidayName
+				? `\n🛌 Libur/Off Shift: *${summary.offSchedule}*`
+				: "";
+
 		await this.sendText(
 			chatId,
-			`📊 *Dashboard Hari Ini*\n━━━━━━━━━━━━━━━━━━━━\n👥 Total Pegawai Aktif: *${total}*\n✅ Hadir: *${present}*\n⚠️ Terlambat: *${late}*\n❌ Belum Absen: *${Math.max(0, total - present)}*\n📡 Perangkat: *${Number(online?.count ?? 0)}/${Number(totalDevices?.count ?? 0)}* online`,
+			`📊 *Dashboard Kehadiran (${dateStr})*${holidayLine}\n━━━━━━━━━━━━━━━━━━━━\n👥 Pegawai Terjadwal: *${summary.scheduled}/${summary.totalActive}*\n✅ Hadir: *${summary.present}* (Tepat: ${summary.onTime}, Terlambat: ${summary.late}, Pulang Cepat: ${summary.earlyOut})\n🏖️ Cuti / Izin: *${summary.leave}*\n⏳ Belum Absen: *${summary.absent}*\n⚠️ Belum Absen Pulang: *${summary.missingClockOut}*${offLine}\n📡 Perangkat: *${Number(online?.count ?? 0)}/${Number(totalDevices?.count ?? 0)}* online`,
+			{ isReply: true },
 		);
 	}
 
@@ -1086,62 +1549,271 @@ export class OpenWaClient {
 			await this.sendText(
 				msg.chatId,
 				"⚠️ Nomor WhatsApp Anda belum terdaftar di data pegawai. Hubungi HRD/Admin untuk mendaftarkan nomor WA Anda.",
+				{ isReply: true },
 			);
 			return;
 		}
 		const { dateStr, start, end } = wibDayRange();
-		const logs = await this.db
-			.select()
-			.from(schema.attendanceLogs)
-			.where(
-				and(
-					eq(schema.attendanceLogs.employeeId, employee.id),
-					between(schema.attendanceLogs.timestamp, start, end),
-				),
-			);
-		const sorted = [...logs].sort(
-			(a, b) => a.timestamp.getTime() - b.timestamp.getTime(),
+		const [allShifts, assignments, logs, [holiday], approvedLeaves] =
+			await Promise.all([
+				this.db
+					.select()
+					.from(schema.shifts)
+					.where(eq(schema.shifts.isActive, true)),
+				this.db
+					.select()
+					.from(schema.employeeShiftAssignments)
+					.where(eq(schema.employeeShiftAssignments.employeeId, employee.id)),
+				this.db
+					.select()
+					.from(schema.attendanceLogs)
+					.where(
+						and(
+							eq(schema.attendanceLogs.employeeId, employee.id),
+							between(schema.attendanceLogs.timestamp, start, end),
+						),
+					),
+				this.db
+					.select({ name: schema.holidays.name })
+					.from(schema.holidays)
+					.where(eq(schema.holidays.date, dateStr))
+					.limit(1),
+				this.db
+					.select()
+					.from(schema.leaves)
+					.where(
+						and(
+							eq(schema.leaves.employeeId, employee.id),
+							eq(schema.leaves.status, "APPROVED"),
+							lte(schema.leaves.startDate, dateStr),
+							gte(schema.leaves.endDate, dateStr),
+						),
+					),
+			]);
+
+		const candidateShifts = getCandidateShiftsForDate(
+			employee.id,
+			employee.shiftIds,
+			assignments,
+			allShifts,
+			dateStr,
 		);
-		const inLog = sorted.find((l) => l.type === "IN") ?? sorted[0];
-		const outLog =
-			[...sorted].reverse().find((l) => l.type === "OUT") ??
-			(sorted.length > 1 ? sorted[sorted.length - 1] : undefined);
+		const { shift, inLog, outLog } = selectBestShiftForDay(
+			logs,
+			candidateShifts,
+		);
+		const isHoliday = Boolean(holiday);
+		const isWorkDay = Boolean(shift) && !isHoliday;
+		const evaluated = evaluateRecapDay({
+			dateStr,
+			todayStr: dateStr,
+			isWorkDay,
+			hasApprovedLeave: approvedLeaves.length > 0,
+			inLog,
+			outLog,
+			shift,
+		});
+
+		const shiftLabel = isHoliday
+			? `Hari Libur (${holiday?.name})`
+			: shift
+				? `${shift.name} (${shift.startTime.slice(0, 5)}–${shift.endTime.slice(0, 5)} WIB)`
+				: "Tidak ada jadwal shift hari ini";
+		const statusLabel = isHoliday
+			? `Libur (${holiday?.name})`
+			: formatIndonesianStatus(
+					evaluated.status,
+					evaluated.lateMinutes,
+					evaluated.earlyOutMinutes,
+				);
+
 		await this.sendText(
 			msg.chatId,
-			`📋 *Status Presensi Hari Ini (${dateStr})*\n👤 *${employee.name}*\n━━━━━━━━━━━━━━━━━━━━\n🟢 Masuk: *${inLog ? `${formatWibTime(inLog.timestamp)} WIB` : "Belum tercatat"}*\n🚪 Pulang: *${outLog && outLog.id !== inLog?.id ? `${formatWibTime(outLog.timestamp)} WIB` : "Belum tercatat"}*`,
+			`📋 *Status Presensi Hari Ini (${dateStr})*\n👤 *${employee.name}* (${employee.employeeCode})\n📅 Shift: *${shiftLabel}*\n━━━━━━━━━━━━━━━━━━━━\n🟢 Masuk: *${inLog ? `${wibTimeStr(inLog.timestamp)} WIB` : "Belum tercatat"}*\n🚪 Pulang: *${outLog ? `${wibTimeStr(outLog.timestamp)} WIB` : "Belum tercatat"}*\n📌 Status: *${statusLabel}*`,
+			{ isReply: true },
 		);
 	}
 
-	private async handleMyAttendanceCommand(msg: OpenWaIncomingMessage) {
+	private async handleScheduleCommand(msg: OpenWaIncomingMessage) {
 		const employee = await this.findEmployeeBySender(msg.senderId);
 		if (!employee) {
 			await this.sendText(
 				msg.chatId,
 				"⚠️ Nomor WhatsApp Anda belum terdaftar di data pegawai. Hubungi HRD/Admin untuk mendaftarkan nomor WA Anda.",
+				{ isReply: true },
 			);
 			return;
 		}
-		const { start, end } = wibMonthRange();
-		const logs = await this.db
-			.select()
-			.from(schema.attendanceLogs)
-			.where(
-				and(
-					eq(schema.attendanceLogs.employeeId, employee.id),
-					gte(schema.attendanceLogs.timestamp, start),
-					lte(schema.attendanceLogs.timestamp, end),
-				),
+		const { dateStr } = wibDayRange();
+		const [allShifts, assignments, [holiday]] = await Promise.all([
+			this.db
+				.select()
+				.from(schema.shifts)
+				.where(eq(schema.shifts.isActive, true)),
+			this.db
+				.select()
+				.from(schema.employeeShiftAssignments)
+				.where(eq(schema.employeeShiftAssignments.employeeId, employee.id)),
+			this.db
+				.select({ name: schema.holidays.name })
+				.from(schema.holidays)
+				.where(eq(schema.holidays.date, dateStr))
+				.limit(1),
+		]);
+
+		const datedShiftIds = assignments
+			.filter(
+				(a) => a.startDate <= dateStr && (!a.endDate || a.endDate >= dateStr),
+			)
+			.map((a) => a.shiftId);
+		const activeShiftIds = new Set<number>(
+			datedShiftIds.length ? datedShiftIds : employee.shiftIds,
+		);
+		const activeShifts = allShifts
+			.filter(
+				(s) =>
+					activeShiftIds.has(s.id) &&
+					(!s.effectiveFrom || dateStr >= s.effectiveFrom) &&
+					(!s.effectiveTo || dateStr <= s.effectiveTo),
+			)
+			.sort(
+				(a, b) =>
+					(b.effectiveFrom ?? "").localeCompare(a.effectiveFrom ?? "") ||
+					a.id - b.id,
 			);
-		const presentDays = new Set(logs.map((l) => wibDateStr(l.timestamp))).size;
-		const lateCount = logs.filter(
-			(l) => l.type === "IN" && l.status === "LATE",
-		).length;
-		const earlyOutCount = logs.filter(
-			(l) => l.type === "OUT" && l.status === "EARLY_OUT",
-		).length;
+
+		if (!activeShifts.length) {
+			await this.sendText(
+				msg.chatId,
+				`📅 *Jadwal Shift — ${employee.name}*\n━━━━━━━━━━━━━━━━━━━━\nBelum ada jadwal shift aktif yang ditugaskan. Silakan hubungi HRD/Admin.`,
+				{ isReply: true },
+			);
+			return;
+		}
+
+		const lines = activeShifts.map((s) => {
+			const tolIn =
+				s.toleranceMinutes > 0 ? ` (tol. ${s.toleranceMinutes} mnt)` : "";
+			const tolOut =
+				s.earlyOutTolerance > 0
+					? ` (tol. pulang ${s.earlyOutTolerance} mnt)`
+					: "";
+			const winIn =
+				s.minInTime || s.maxLateTime
+					? `\n   ↳ Rentang masuk: ${s.minInTime?.slice(0, 5) ?? "00:00"}–${s.maxLateTime?.slice(0, 5) ?? "-"} WIB`
+					: "";
+			const winOut =
+				s.minOutTime || s.maxOutTime
+					? `\n   ↳ Rentang pulang: ${s.minOutTime?.slice(0, 5) ?? "-"}–${s.maxOutTime?.slice(0, 5) ?? "23:59"} WIB`
+					: "";
+			return `• *${s.name}*\n  🕒 ${s.startTime.slice(0, 5)}–${s.endTime.slice(0, 5)} WIB${tolIn}${tolOut}\n  📆 Hari: ${formatWorkDaysId(s.workDays)}${winIn}${winOut}`;
+		});
+
+		const todayShifts = getCandidateShiftsForDate(
+			employee.id,
+			employee.shiftIds,
+			assignments,
+			allShifts,
+			dateStr,
+		);
+		const todayNote = holiday
+			? `\n\n🗓️ Hari ini (${dateStr}): *Hari Libur — ${holiday.name}*`
+			: todayShifts[0]
+				? `\n\n📌 Hari ini (${dateStr}): *${todayShifts[0].name}* (${todayShifts[0].startTime.slice(0, 5)}–${todayShifts[0].endTime.slice(0, 5)} WIB)`
+				: `\n\n📌 Hari ini (${dateStr}): *Libur / Off Shift*`;
+
 		await this.sendText(
 			msg.chatId,
-			`👤 *Rekap Bulan Ini — ${employee.name}*\n━━━━━━━━━━━━━━━━━━━━\n✅ Hadir: *${presentDays} hari*\n⚠️ Terlambat: *${lateCount} kali*\n🏃 Pulang Cepat: *${earlyOutCount} kali*`,
+			`📅 *Jadwal Shift — ${employee.name}*\n━━━━━━━━━━━━━━━━━━━━\n${lines.join("\n\n")}${todayNote}`,
+			{ isReply: true },
+		);
+	}
+
+	private async handleMyAttendanceCommand(
+		msg: OpenWaIncomingMessage,
+		args: string[] = [],
+	) {
+		const employee = await this.findEmployeeBySender(msg.senderId);
+		if (!employee) {
+			await this.sendText(
+				msg.chatId,
+				"⚠️ Nomor WhatsApp Anda belum terdaftar di data pegawai. Hubungi HRD/Admin untuk mendaftarkan nomor WA Anda.",
+				{ isReply: true },
+			);
+			return;
+		}
+		const { month, year } = parseMonthYearArgs(args);
+		const { start, end, startDate, endDate } = wibMonthRange(year, month);
+		const todayStr = wibDateStr();
+		const [allShifts, assignments, logs, holidayRows, approvedLeaves] =
+			await Promise.all([
+				this.db.select().from(schema.shifts),
+				this.db
+					.select()
+					.from(schema.employeeShiftAssignments)
+					.where(eq(schema.employeeShiftAssignments.employeeId, employee.id)),
+				this.db
+					.select()
+					.from(schema.attendanceLogs)
+					.where(
+						and(
+							eq(schema.attendanceLogs.employeeId, employee.id),
+							gte(schema.attendanceLogs.timestamp, start),
+							lte(schema.attendanceLogs.timestamp, end),
+						),
+					),
+				this.db
+					.select({ date: schema.holidays.date })
+					.from(schema.holidays)
+					.where(between(schema.holidays.date, startDate, endDate)),
+				this.db
+					.select({
+						employeeId: schema.leaves.employeeId,
+						type: schema.leaves.type,
+						startDate: schema.leaves.startDate,
+						endDate: schema.leaves.endDate,
+						status: schema.leaves.status,
+					})
+					.from(schema.leaves)
+					.where(
+						and(
+							eq(schema.leaves.employeeId, employee.id),
+							eq(schema.leaves.status, "APPROVED"),
+							lte(schema.leaves.startDate, endDate),
+							gte(schema.leaves.endDate, startDate),
+						),
+					),
+			]);
+
+		const recap = buildEmployeeMonthlyRecap({
+			employeeId: employee.id,
+			employeeShiftIds: employee.shiftIds,
+			assignments,
+			allShifts,
+			logs,
+			holidays: new Set(holidayRows.map((h) => h.date)),
+			approvedLeaves,
+			year,
+			month,
+			todayStr,
+		});
+
+		const periodLabel = `${MONTH_NAMES_ID[month - 1] ?? month} ${year}`;
+		const shiftText = recap.shiftNames.join(", ") || "-";
+		const p = recap.penalty;
+		const penaltyDetail = [
+			p.penaltyMins > 0 ? `Akumulasi menit ${p.penaltyMins}h` : null,
+			p.penaltyPunch > 0 ? `Lupa absen ${p.penaltyPunch}h` : null,
+			p.totalAbsent > 0 ? `Alpa ${p.totalAbsent}h` : null,
+			p.totalLeave > 0 ? `Cuti/Izin ${p.totalLeave}h` : null,
+		]
+			.filter(Boolean)
+			.join(" + ");
+
+		await this.sendText(
+			msg.chatId,
+			`👤 *Laporan Presensi — ${employee.name}*\n📅 Periode: *${periodLabel}*\n🏷️ Shift: ${shiftText}\n━━━━━━━━━━━━━━━━━━━━\n✅ Hadir: *${recap.totalPresent} hari* (dari ${recap.totalWorkDays} hari kerja)\n⚠️ Terlambat: *${recap.totalLate} kali* (${recap.totalLateMinutesSum} mnt)\n🏃 Pulang Cepat: *${recap.totalEarlyOut} kali* (${recap.totalEarlyOutMinutesSum} mnt)\n🏖️ Cuti / Izin: *${recap.totalLeave} hari*\n❌ Tidak Hadir (Alpa): *${recap.totalAbsent} hari*\n⏰ Lupa Absen (1x scan): *${p.missed} hari*\n📉 Total Potongan: *${p.total} hari*${penaltyDetail ? `\n   ↳ _${penaltyDetail}_` : ""}`,
+			{ isReply: true },
 		);
 	}
 
@@ -1151,11 +1823,14 @@ export class OpenWaClient {
 			await this.sendText(
 				msg.chatId,
 				"ℹ️ Format pengajuan izin:\n*/izin <alasan>*\nContoh: */izin Urusan keluarga mendesak*",
+				{ isReply: true },
 			);
 			return;
 		}
 		if (trimmed.length > 500) {
-			await this.sendText(msg.chatId, "⚠️ Alasan izin maksimal 500 karakter.");
+			await this.sendText(msg.chatId, "⚠️ Alasan izin maksimal 500 karakter.", {
+				isReply: true,
+			});
 			return;
 		}
 		const employee = await this.findEmployeeBySender(msg.senderId);
@@ -1163,6 +1838,7 @@ export class OpenWaClient {
 			await this.sendText(
 				msg.chatId,
 				"⚠️ Nomor WhatsApp Anda belum terdaftar di data pegawai. Hubungi HRD/Admin terlebih dahulu.",
+				{ isReply: true },
 			);
 			return;
 		}
@@ -1182,6 +1858,7 @@ export class OpenWaClient {
 			await this.sendText(
 				msg.chatId,
 				"⚠️ Periode Jaspel bulan ini sudah dikunci. Silakan hubungi HRD/Admin.",
+				{ isReply: true },
 			);
 			return;
 		}
@@ -1201,6 +1878,7 @@ export class OpenWaClient {
 			await this.sendText(
 				msg.chatId,
 				"⚠️ Anda sudah memiliki pengajuan cuti/izin aktif untuk hari ini.",
+				{ isReply: true },
 			);
 			return;
 		}
@@ -1221,6 +1899,7 @@ export class OpenWaClient {
 		await this.sendText(
 			msg.chatId,
 			`✅ Pengajuan izin Anda untuk tanggal *${today}* berhasil dikirim dan menunggu persetujuan HRD/Admin.`,
+			{ isReply: true },
 		);
 	}
 }

@@ -282,6 +282,11 @@ queueWorker.on("failed", (job, error) => {
 
 await telegram.start();
 await openwa.refreshSettings(true);
+void openwa.ensureWebhookRegistered(true).catch((error) => {
+	console.warn(
+		`OpenWA startup webhook auto-sync failed: ${(error as Error).message}`,
+	);
+});
 void queueWorker.run().catch((error) => {
 	console.error(`Queue worker stopped: ${(error as Error).message}`);
 	workerState = "starting";

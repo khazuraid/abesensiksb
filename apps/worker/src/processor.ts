@@ -46,6 +46,8 @@ type ProcessorDeps = {
 		device: string;
 	}): Promise<void>;
 	notifyWhatsapp?(data: {
+		employeeId: number;
+		timestamp: Date;
 		name: string;
 		time: string;
 		type: "IN" | "OUT";
@@ -131,6 +133,8 @@ export async function processAttendanceJob(
 			name: "whatsapp",
 			run: () =>
 				deps.notifyWhatsapp!({
+					employeeId: log.employeeId,
+					timestamp: log.timestamp,
 					name: employee?.name || "Unknown",
 					time: formattedTime,
 					type: log.type,

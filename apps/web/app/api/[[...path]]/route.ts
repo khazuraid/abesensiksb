@@ -48,7 +48,7 @@ import {
 	notifyOpenWaLeaveCreated,
 	notifyOpenWaLeaveReviewed,
 	sendOpenWaTestMessage,
-	verifySecretConstantTime,
+	syncOpenWaWebhook,
 } from "@/lib/server/openwa";
 
 export const runtime = "nodejs";
@@ -216,6 +216,17 @@ function xlsx(
 	);
 }
 
+function requestPublicOrigin(request: NextRequest): string {
+	const proto =
+		request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() ||
+		request.nextUrl.protocol.replace(":", "");
+	const host =
+		request.headers.get("x-forwarded-host")?.split(",")[0]?.trim() ||
+		request.headers.get("host")?.trim() ||
+		request.nextUrl.host;
+	return host ? `${proto}://${host}` : request.nextUrl.origin;
+}
+
 export async function GET(request: NextRequest) {
 	return handle(request, async () => {
 		const path = segments(request);
@@ -358,7 +369,8 @@ export async function GET(request: NextRequest) {
 				return settings.getAll();
 			case "openwa":
 				requireRole(user, [...admin]);
-				if (path[1] === "status") return getOpenWaStatus(settings);
+				if (path[1] === "status")
+					return getOpenWaStatus(settings, requestPublicOrigin(request));
 				break;
 		}
 		throw new ApiError(404, "Route not found");
@@ -381,35 +393,6 @@ export async function POST(request: NextRequest) {
 				...data,
 				institutionName,
 			});
-		}
-		if (path[0] === "webhooks" && path[1] === "openwa") {
-			const cfg = await loadOpenWaConfig(settings);
-			if (cfg.webhookSecret) {
-				const provided =
-					request.headers.get("x-openwa-secret") ||
-					request.headers.get("api_key") ||
-					request.nextUrl.searchParams.get("secret");
-				if (!verifySecretConstantTime(cfg.webhookSecret, provided)) {
-					throw new ApiError(401, "Unauthorized webhook");
-				}
-			}
-			const workerPort = Number(process.env.WORKER_PORT) || 8888;
-			const workerBase = (
-				process.env.WORKER_INTERNAL_URL || `http://127.0.0.1:${workerPort}`
-			).replace(/\/+$/, "");
-			const res = await fetch(`${workerBase}/webhooks/openwa`, {
-				method: "POST",
-				headers: {
-					"Content-Type": "application/json",
-					...(cfg.webhookSecret
-						? { "x-openwa-secret": cfg.webhookSecret }
-						: {}),
-				},
-				body: JSON.stringify(body ?? {}),
-				signal: AbortSignal.timeout(10_000),
-			});
-			if (!res.ok) throw new ApiError(res.status, "Worker webhook error");
-			return res.json();
 		}
 		const user = await readValidSession(request);
 		switch (path[0]) {
@@ -633,6 +616,27 @@ export async function POST(request: NextRequest) {
 						sendOpenWaTestMessage(settings, data.to, data.message),
 					);
 				}
+				if (path[1] === "sync-webhook") {
+					const data = parseWith(
+						z
+							.object({
+								webhookUrl: z.string().trim().max(500).optional(),
+							})
+							.optional(),
+						body ?? {},
+					);
+					return audited(
+						user.userId,
+						"SYNC_WEBHOOK",
+						"openwa",
+						{ webhookUrl: data?.webhookUrl ?? null },
+						() =>
+							syncOpenWaWebhook(settings, {
+								requestOrigin: requestPublicOrigin(request),
+								overrideUrl: data?.webhookUrl || undefined,
+							}),
+					);
+				}
 				break;
 		}
 		throw new ApiError(404, "Route not found");
@@ -846,7 +850,31 @@ export async function PUT(request: NextRequest) {
 				"UPDATE",
 				"settings",
 				{ keys: Object.keys(parsed) },
-				() => settings.setBulk(parsed),
+				async () => {
+					const result = await settings.setBulk(parsed);
+					const cfg = await loadOpenWaConfig(settings);
+					if (cfg.enabled && cfg.apiUrl) {
+						try {
+							const webhookSync = await syncOpenWaWebhook(settings, {
+								requestOrigin: requestPublicOrigin(request),
+							});
+							return { ...result, webhookSync };
+						} catch (error) {
+							return {
+								...result,
+								webhookSync: {
+									synced: false,
+									mode: "gateway" as const,
+									message:
+										error instanceof Error
+											? error.message
+											: "Gagal menyinkronkan webhook OpenWA otomatis",
+								},
+							};
+						}
+					}
+					return result;
+				},
 			);
 		}
 		requireRole(user, [...managers]);

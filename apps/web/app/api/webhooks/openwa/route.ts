@@ -61,7 +61,7 @@ export async function POST(request: NextRequest) {
 			method: "POST",
 			headers: forwardHeaders,
 			body: rawBuffer,
-			signal: AbortSignal.timeout(10_000),
+			signal: AbortSignal.timeout(20_000),
 		});
 		const text = await res.text();
 		return new NextResponse(text, {

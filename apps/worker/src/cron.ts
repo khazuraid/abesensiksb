@@ -2,6 +2,17 @@ import type { db as database } from "@adms/database";
 import * as schema from "@adms/database";
 import { CronJob } from "cron";
 import { and, between, eq, gte, inArray, lt, lte, sql } from "drizzle-orm";
+import {
+	type AttendanceLogPoint,
+	buildDailyReportSummary,
+	computeShiftClockInReminderWindow,
+	computeShiftClockOutReminderWindow,
+	getCandidateShiftsForDate,
+	parseTimeMinutes,
+	selectBestShiftForDay,
+	wibDayRange,
+	wibTimeStr,
+} from "./attendance-rules.js";
 import type { OpenWaClient } from "./openwa.js";
 import { escapeTelegramHtml, type TelegramBot } from "./telegram.js";
 
@@ -16,31 +27,6 @@ export const workerCronSchedules = {
 	deviceDowntime: "*/10 * * * *",
 	deviceCapacity: "0 12 * * *",
 } as const;
-
-function wibParts(now = new Date()) {
-	const parts = new Intl.DateTimeFormat("en-CA", {
-		timeZone: "Asia/Jakarta",
-		year: "numeric",
-		month: "2-digit",
-		day: "2-digit",
-		hour: "2-digit",
-		minute: "2-digit",
-		hourCycle: "h23",
-	}).formatToParts(now);
-	const get = (type: Intl.DateTimeFormatPartTypes) =>
-		parts.find((p) => p.type === type)?.value ?? "";
-	const dateStr = `${get("year")}-${get("month")}-${get("day")}`;
-	const hhmm = `${get("hour")}:${get("minute")}`;
-	const [y = 2026, m = 1, d = 1] = dateStr.split("-").map(Number);
-	const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
-	return { dateStr, hhmm, weekday };
-}
-
-function todayRange(now = new Date()) {
-	const { dateStr } = wibParts(now);
-	const start = new Date(`${dateStr}T00:00:00+07:00`);
-	return { dateStr, start, end: new Date(start.getTime() + 86_400_000 - 1) };
-}
 
 export class WorkerCron {
 	private jobs: CronJob[] = [];
@@ -90,6 +76,7 @@ export class WorkerCron {
 		try {
 			await this.telegram.refreshSettings(true);
 			await this.openwa?.refreshSettings(true);
+			void this.openwa?.ensureWebhookRegistered(false).catch(() => undefined);
 			await task();
 		} catch (error) {
 			this.logger.error(`Worker cron failed: ${(error as Error).message}`);
@@ -163,18 +150,15 @@ export class WorkerCron {
 	}
 
 	private async missingClockInReminder() {
-		const waSettings = this.openwa?.getSettings();
-		const reminderTime = waSettings?.reminderTime ?? "08:00";
-		const { hhmm } = wibParts();
-		if (hhmm < reminderTime) return;
-		return this.once("missing-clock-in", this.periodKey(), async () => {
-			await this.doMissingClockInReminder();
-		});
+		await this.doMissingClockInReminder();
 	}
 
-	async doMissingClockInReminder() {
-		const { dateStr, start, end } = todayRange();
-		const { weekday } = wibParts();
+	async doMissingClockInReminder(now = new Date()) {
+		const { dateStr, start, end } = wibDayRange(now);
+		const nowMinutes = parseTimeMinutes(wibTimeStr(now));
+		const waSettings = this.openwa?.getSettings();
+		const reminderTime = waSettings?.reminderTime ?? "08:00";
+
 		const [holiday] = await this.db
 			.select({ id: schema.holidays.id })
 			.from(schema.holidays)
@@ -199,7 +183,13 @@ export class WorkerCron {
 					.where(eq(schema.shifts.isActive, true)),
 				this.db.select().from(schema.employeeShiftAssignments),
 				this.db
-					.select({ employeeId: schema.attendanceLogs.employeeId })
+					.select({
+						id: schema.attendanceLogs.id,
+						employeeId: schema.attendanceLogs.employeeId,
+						timestamp: schema.attendanceLogs.timestamp,
+						type: schema.attendanceLogs.type,
+						status: schema.attendanceLogs.status,
+					})
 					.from(schema.attendanceLogs)
 					.where(between(schema.attendanceLogs.timestamp, start, end)),
 				this.db
@@ -214,99 +204,132 @@ export class WorkerCron {
 					),
 			]);
 
-		const clockedInIds = new Set(todayLogs.map((l) => l.employeeId));
+		const logsByEmployee = new Map<number, AttendanceLogPoint[]>();
+		for (const log of todayLogs) {
+			const list = logsByEmployee.get(log.employeeId) ?? [];
+			list.push(log);
+			logsByEmployee.set(log.employeeId, list);
+		}
 		const leaveIds = new Set(approvedLeaves.map((l) => l.employeeId));
 
-		const missing: Array<{
-			name: string;
-			whatsappPhone: string | null;
-			shift: { name: string; startTime: string; endTime: string };
-		}> = [];
+		const missingByShift = new Map<
+			number,
+			{
+				shift: {
+					id: number;
+					name: string;
+					startTime: string;
+					endTime: string;
+				};
+				employees: Array<{
+					name: string;
+					whatsappPhone: string | null;
+				}>;
+			}
+		>();
 
 		for (const emp of activeEmployees) {
-			if (clockedInIds.has(emp.id) || leaveIds.has(emp.id)) continue;
-			const datedShiftIds = assignments
-				.filter(
-					(a) =>
-						a.employeeId === emp.id &&
-						a.startDate <= dateStr &&
-						(!a.endDate || a.endDate >= dateStr),
-				)
-				.map((a) => a.shiftId);
-			const applicableShiftIds = datedShiftIds.length
-				? datedShiftIds
-				: emp.shiftIds;
-			const todayShift = allShifts.find(
-				(s) =>
-					applicableShiftIds.includes(s.id) &&
-					s.workDays.includes(weekday) &&
-					(!s.effectiveFrom || dateStr >= s.effectiveFrom) &&
-					(!s.effectiveTo || dateStr <= s.effectiveTo),
+			if (leaveIds.has(emp.id)) continue;
+			const candidateShifts = getCandidateShiftsForDate(
+				emp.id,
+				emp.shiftIds,
+				assignments,
+				allShifts,
+				dateStr,
 			);
-			if (!todayShift) continue;
-			missing.push({
+			if (!candidateShifts.length) continue;
+
+			const empLogs = logsByEmployee.get(emp.id) ?? [];
+			const { shift, inLog, outLog } = selectBestShiftForDay(
+				empLogs,
+				candidateShifts,
+			);
+			if (!shift || inLog || outLog) continue;
+
+			const { triggerMinutes, cutoffMinutes } =
+				computeShiftClockInReminderWindow(shift, reminderTime);
+			if (nowMinutes < triggerMinutes || nowMinutes >= cutoffMinutes) {
+				continue;
+			}
+
+			const group = missingByShift.get(shift.id) ?? {
+				shift: {
+					id: shift.id,
+					name: shift.name,
+					startTime: shift.startTime,
+					endTime: shift.endTime,
+				},
+				employees: [],
+			};
+			group.employees.push({
 				name: emp.name,
 				whatsappPhone: emp.whatsappPhone,
-				shift: {
-					name: todayShift.name,
-					startTime: todayShift.startTime,
-					endTime: todayShift.endTime,
-				},
 			});
+			missingByShift.set(shift.id, group);
 		}
 
-		if (!missing.length) return { reminded: 0 };
+		if (!missingByShift.size) return { reminded: 0, personalSent: 0 };
 
-		const waCfg = this.openwa?.getSettings();
-		let personalSent = 0;
-		if (this.openwa && waCfg?.enabled && waCfg.notifyMissingClockIn) {
-			for (const [idx, item] of missing.entries()) {
-				if (!item.whatsappPhone) continue;
-				try {
-					const sent = await this.openwa.sendMissingClockInReminder(
-						item,
-						item.shift,
-						dateStr,
-						idx,
-					);
-					if (sent) personalSent++;
-				} catch (error) {
-					this.logger.error(
-						`OpenWA missing clock-in reminder failed for ${item.name}: ${(error as Error).message}`,
-					);
-				}
-			}
-			const listLines = missing
-				.slice(0, 30)
-				.map((item) => `• ${item.name} (${item.shift.name})`)
-				.join("\n");
-			const extra =
-				missing.length > 30 ? `\n...dan ${missing.length - 30} lainnya` : "";
-			await this.openwa
-				.sendGroupNotification(
-					`⏰ *Pengingat Pegawai Belum Absen (${dateStr})*\n━━━━━━━━━━━━━━━━━━━━\nTotal belum absen: *${missing.length}* pegawai\n${listLines}${extra}`,
-				)
-				.catch((error) =>
-					this.logger.error(
-						`OpenWA missing clock-in group summary failed: ${(error as Error).message}`,
-					),
-				);
+		let totalReminded = 0;
+		let totalPersonalSent = 0;
+
+		for (const [shiftId, group] of missingByShift) {
+			await this.once(
+				"missing-clock-in",
+				`${dateStr}:shift:${shiftId}`,
+				async () => {
+					const waCfg = this.openwa?.getSettings();
+					if (this.openwa && waCfg?.enabled && waCfg.notifyMissingClockIn) {
+						for (const [idx, emp] of group.employees.entries()) {
+							if (!emp.whatsappPhone) continue;
+							try {
+								const sent = await this.openwa.sendMissingClockInReminder(
+									emp,
+									group.shift,
+									dateStr,
+									idx,
+								);
+								if (sent) totalPersonalSent++;
+							} catch (error) {
+								this.logger.error(
+									`OpenWA missing clock-in reminder failed for ${emp.name}: ${(error as Error).message}`,
+								);
+							}
+						}
+						const listLines = group.employees
+							.slice(0, 30)
+							.map((emp) => `• ${emp.name}`)
+							.join("\n");
+						const extra =
+							group.employees.length > 30
+								? `\n...dan ${group.employees.length - 30} lainnya`
+								: "";
+						await this.openwa
+							.sendGroupNotification(
+								`⏰ *Pengingat Belum Absen Masuk (${dateStr})*\n📅 Shift: *${group.shift.name}* (${group.shift.startTime.slice(0, 5)}–${group.shift.endTime.slice(0, 5)} WIB)\n━━━━━━━━━━━━━━━━━━━━\nTotal belum absen: *${group.employees.length}* pegawai\n${listLines}${extra}`,
+							)
+							.catch((error) =>
+								this.logger.error(
+									`OpenWA missing clock-in group summary failed: ${(error as Error).message}`,
+								),
+							);
+					}
+
+					const tgLines = group.employees
+						.slice(0, 30)
+						.map((emp) => `• ${escapeTelegramHtml(emp.name)}`)
+						.join("\n");
+					await this.telegram
+						.sendNotification(
+							`<b>⏰ Pengingat Belum Absen Masuk (${dateStr})</b>\n📅 Shift: <b>${escapeTelegramHtml(group.shift.name)}</b> (${group.shift.startTime.slice(0, 5)}–${group.shift.endTime.slice(0, 5)} WIB)\nTotal belum absen: <b>${group.employees.length}</b> pegawai\n${tgLines}`,
+						)
+						.catch(() => undefined);
+					totalReminded += group.employees.length;
+				},
+			);
 		}
 
-		const tgLines = missing
-			.slice(0, 30)
-			.map(
-				(item) =>
-					`• ${escapeTelegramHtml(item.name)} (${escapeTelegramHtml(item.shift.name)})`,
-			)
-			.join("\n");
-		await this.telegram
-			.sendNotification(
-				`<b>⏰ Pengingat Pegawai Belum Absen (${dateStr})</b>\nTotal belum absen: <b>${missing.length}</b> pegawai\n${tgLines}`,
-			)
-			.catch(() => undefined);
-
-		return { reminded: missing.length, personalSent };
+		return { reminded: totalReminded, personalSent: totalPersonalSent };
 	}
 
 	private async dailyReport() {
@@ -316,29 +339,81 @@ export class WorkerCron {
 	}
 
 	private async doDailyReport() {
-		const { dateStr, start, end } = todayRange();
-		const [employees] = await this.db
-			.select({ count: sql<number>`count(*)` })
-			.from(schema.employees)
-			.where(eq(schema.employees.isActive, true));
-		const logs = await this.db
-			.select({
-				employeeId: schema.attendanceLogs.employeeId,
-				status: schema.attendanceLogs.status,
-				type: schema.attendanceLogs.type,
-			})
-			.from(schema.attendanceLogs)
-			.where(between(schema.attendanceLogs.timestamp, start, end));
-		const total = Number(employees?.count ?? 0);
-		const present = new Set(logs.map((log) => log.employeeId)).size;
-		const late = logs.filter(
-			(log) => log.type === "IN" && log.status === "LATE",
-		).length;
-		const absent = Math.max(0, total - present);
+		const { dateStr, start, end } = wibDayRange();
+		const [
+			activeEmployees,
+			allShifts,
+			assignments,
+			todayLogs,
+			approvedLeaves,
+			[holiday],
+		] = await Promise.all([
+			this.db
+				.select({
+					id: schema.employees.id,
+					shiftIds: schema.employees.shiftIds,
+				})
+				.from(schema.employees)
+				.where(eq(schema.employees.isActive, true)),
+			this.db
+				.select()
+				.from(schema.shifts)
+				.where(eq(schema.shifts.isActive, true)),
+			this.db.select().from(schema.employeeShiftAssignments),
+			this.db
+				.select({
+					id: schema.attendanceLogs.id,
+					employeeId: schema.attendanceLogs.employeeId,
+					timestamp: schema.attendanceLogs.timestamp,
+					type: schema.attendanceLogs.type,
+					status: schema.attendanceLogs.status,
+				})
+				.from(schema.attendanceLogs)
+				.where(between(schema.attendanceLogs.timestamp, start, end)),
+			this.db
+				.select({
+					employeeId: schema.leaves.employeeId,
+					type: schema.leaves.type,
+					startDate: schema.leaves.startDate,
+					endDate: schema.leaves.endDate,
+					status: schema.leaves.status,
+				})
+				.from(schema.leaves)
+				.where(
+					and(
+						eq(schema.leaves.status, "APPROVED"),
+						lte(schema.leaves.startDate, dateStr),
+						gte(schema.leaves.endDate, dateStr),
+					),
+				),
+			this.db
+				.select({ name: schema.holidays.name })
+				.from(schema.holidays)
+				.where(eq(schema.holidays.date, dateStr))
+				.limit(1),
+		]);
+
+		const summary = buildDailyReportSummary({
+			dateStr,
+			holidayName: holiday?.name ?? null,
+			employees: activeEmployees,
+			assignments,
+			allShifts,
+			todayLogs,
+			approvedLeaves,
+		});
+
+		const tgHoliday = summary.holidayName
+			? `\n🗓️ Hari Libur: <b>${escapeTelegramHtml(summary.holidayName)}</b>`
+			: "";
+		const tgOff =
+			summary.offSchedule > 0 && !summary.holidayName
+				? `\n🛌 Libur/Off Shift: <b>${summary.offSchedule}</b>`
+				: "";
 
 		await this.telegram
 			.sendNotification(
-				`<b>📋 [AUTO-REPORT] Rekapitulasi Akhir Hari</b>\n━━━━━━━━━━━━━━━━━━━━━\n👥 Total Pegawai Aktif: <b>${total}</b>\n✅ Hadir: <b>${present}</b>\n⚠️ Terlambat: <b>${late}</b>\n❌ Tidak Hadir: <b>${absent}</b>`,
+				`<b>📋 [AUTO-REPORT] Rekapitulasi Akhir Hari (${dateStr})</b>${tgHoliday}\n━━━━━━━━━━━━━━━━━━━━━\n👥 Pegawai Terjadwal: <b>${summary.scheduled}/${summary.totalActive}</b>\n✅ Hadir: <b>${summary.present}</b> (Tepat: ${summary.onTime}, Terlambat: ${summary.late}, Pulang Cepat: ${summary.earlyOut})\n🏖️ Cuti / Izin: <b>${summary.leave}</b>\n❌ Tidak Hadir: <b>${summary.absent}</b>\n⚠️ Belum Absen Pulang: <b>${summary.missingClockOut}</b>${tgOff}`,
 			)
 			.catch((error) =>
 				this.logger.error(
@@ -347,9 +422,16 @@ export class WorkerCron {
 			);
 
 		if (this.openwa?.getSettings().notifyDailyReport) {
+			const waHoliday = summary.holidayName
+				? `\n🗓️ Hari Libur: *${summary.holidayName}*`
+				: "";
+			const waOff =
+				summary.offSchedule > 0 && !summary.holidayName
+					? `\n🛌 Libur/Off Shift: *${summary.offSchedule}*`
+					: "";
 			await this.openwa
 				.sendGroupNotification(
-					`📋 *[AUTO-REPORT] Rekapitulasi Akhir Hari (${dateStr})*\n━━━━━━━━━━━━━━━━━━━━\n👥 Total Pegawai Aktif: *${total}*\n✅ Hadir: *${present}*\n⚠️ Terlambat: *${late}*\n❌ Tidak Hadir: *${absent}*`,
+					`📋 *[AUTO-REPORT] Rekapitulasi Akhir Hari (${dateStr})*${waHoliday}\n━━━━━━━━━━━━━━━━━━━━\n👥 Pegawai Terjadwal: *${summary.scheduled}/${summary.totalActive}*\n✅ Hadir: *${summary.present}* (Tepat: ${summary.onTime}, Terlambat: ${summary.late}, Pulang Cepat: ${summary.earlyOut})\n🏖️ Cuti / Izin: *${summary.leave}*\n❌ Tidak Hadir: *${summary.absent}*\n⚠️ Belum Absen Pulang: *${summary.missingClockOut}*${waOff}`,
 				)
 				.catch((error) =>
 					this.logger.error(
@@ -360,76 +442,163 @@ export class WorkerCron {
 	}
 
 	private async missingClockOut() {
-		const waSettings = this.openwa?.getSettings();
-		const clockOutTime = waSettings?.clockOutReminderTime ?? "16:30";
-		const { hhmm } = wibParts();
-		if (hhmm < clockOutTime) return;
-		return this.once("missing-clock-out", this.periodKey(), () =>
-			this.doMissingClockOut(),
-		);
+		await this.doMissingClockOut();
 	}
 
-	private async doMissingClockOut() {
-		const { dateStr, start, end } = todayRange();
-		const logs = await this.db
-			.select({
-				employeeId: schema.attendanceLogs.employeeId,
-				type: schema.attendanceLogs.type,
-				name: schema.employees.name,
-				whatsappPhone: schema.employees.whatsappPhone,
-			})
-			.from(schema.attendanceLogs)
-			.innerJoin(
-				schema.employees,
-				eq(schema.attendanceLogs.employeeId, schema.employees.id),
-			)
-			.where(between(schema.attendanceLogs.timestamp, start, end));
-		const checkedIn = new Map<
+	async doMissingClockOut(now = new Date()) {
+		const { dateStr, start, end } = wibDayRange(now);
+		const nowMinutes = parseTimeMinutes(wibTimeStr(now));
+		const waSettings = this.openwa?.getSettings();
+		const clockOutTime = waSettings?.clockOutReminderTime ?? "16:30";
+
+		const [holiday] = await this.db
+			.select({ id: schema.holidays.id })
+			.from(schema.holidays)
+			.where(eq(schema.holidays.date, dateStr))
+			.limit(1);
+		if (holiday) return { skipped: "holiday", reminded: 0 };
+
+		const [activeEmployees, allShifts, assignments, todayLogs] =
+			await Promise.all([
+				this.db
+					.select({
+						id: schema.employees.id,
+						name: schema.employees.name,
+						shiftIds: schema.employees.shiftIds,
+						whatsappPhone: schema.employees.whatsappPhone,
+					})
+					.from(schema.employees)
+					.where(eq(schema.employees.isActive, true)),
+				this.db
+					.select()
+					.from(schema.shifts)
+					.where(eq(schema.shifts.isActive, true)),
+				this.db.select().from(schema.employeeShiftAssignments),
+				this.db
+					.select({
+						id: schema.attendanceLogs.id,
+						employeeId: schema.attendanceLogs.employeeId,
+						timestamp: schema.attendanceLogs.timestamp,
+						type: schema.attendanceLogs.type,
+						status: schema.attendanceLogs.status,
+					})
+					.from(schema.attendanceLogs)
+					.where(between(schema.attendanceLogs.timestamp, start, end)),
+			]);
+
+		const logsByEmployee = new Map<number, AttendanceLogPoint[]>();
+		for (const log of todayLogs) {
+			const list = logsByEmployee.get(log.employeeId) ?? [];
+			list.push(log);
+			logsByEmployee.set(log.employeeId, list);
+		}
+
+		const missingByShift = new Map<
 			number,
-			{ name: string; whatsappPhone: string | null }
-		>();
-		const checkedOut = new Set<number>();
-		for (const log of logs) {
-			if (log.type === "IN")
-				checkedIn.set(log.employeeId, {
-					name: log.name,
-					whatsappPhone: log.whatsappPhone,
-				});
-			if (log.type === "OUT") checkedOut.add(log.employeeId);
-		}
-		const missingEntries = [...checkedIn]
-			.filter(([id]) => !checkedOut.has(id))
-			.map(([, emp]) => emp);
-		if (missingEntries.length) {
-			const tgList = missingEntries
-				.map((emp) => `• ${escapeTelegramHtml(emp.name)}`)
-				.join("\n");
-			await this.telegram
-				.sendNotification(`<b>⚠️ Peringatan: Lupa Absen Keluar</b>\n${tgList}`)
-				.catch((error) =>
-					this.logger.error(
-						`Telegram missingClockOut failed: ${(error as Error).message}`,
-					),
-				);
-			if (this.openwa?.getSettings().notifyMissingClockOut) {
-				const waList = missingEntries.map((emp) => `• ${emp.name}`).join("\n");
-				await this.openwa
-					.sendGroupNotification(
-						`⚠️ *Peringatan: Lupa Absen Pulang (${dateStr})*\n${waList}`,
-					)
-					.catch((error) =>
-						this.logger.error(
-							`OpenWA missingClockOut group failed: ${(error as Error).message}`,
-						),
-					);
-				for (const [idx, emp] of missingEntries.entries()) {
-					if (!emp.whatsappPhone) continue;
-					await this.openwa
-						.sendMissingClockOutReminder(emp, dateStr, idx)
-						.catch(() => undefined);
-				}
+			{
+				shift: {
+					id: number;
+					name: string;
+					startTime: string;
+					endTime: string;
+					maxOutTime: string | null;
+				};
+				employees: Array<{
+					name: string;
+					whatsappPhone: string | null;
+				}>;
 			}
+		>();
+
+		for (const emp of activeEmployees) {
+			const empLogs = logsByEmployee.get(emp.id);
+			if (!empLogs?.length) continue;
+
+			const candidateShifts = getCandidateShiftsForDate(
+				emp.id,
+				emp.shiftIds,
+				assignments,
+				allShifts,
+				dateStr,
+			);
+			if (!candidateShifts.length) continue;
+
+			const { shift, inLog, outLog } = selectBestShiftForDay(
+				empLogs,
+				candidateShifts,
+			);
+			if (!shift || !inLog || outLog) continue;
+
+			const { triggerMinutes, cutoffMinutes } =
+				computeShiftClockOutReminderWindow(shift, clockOutTime);
+			if (nowMinutes < triggerMinutes || nowMinutes > cutoffMinutes) {
+				continue;
+			}
+
+			const group = missingByShift.get(shift.id) ?? {
+				shift: {
+					id: shift.id,
+					name: shift.name,
+					startTime: shift.startTime,
+					endTime: shift.endTime,
+					maxOutTime: shift.maxOutTime ?? null,
+				},
+				employees: [],
+			};
+			group.employees.push({
+				name: emp.name,
+				whatsappPhone: emp.whatsappPhone,
+			});
+			missingByShift.set(shift.id, group);
 		}
+
+		if (!missingByShift.size) return { reminded: 0 };
+
+		let totalReminded = 0;
+
+		for (const [shiftId, group] of missingByShift) {
+			await this.once(
+				"missing-clock-out",
+				`${dateStr}:shift:${shiftId}`,
+				async () => {
+					const tgList = group.employees
+						.map((emp) => `• ${escapeTelegramHtml(emp.name)}`)
+						.join("\n");
+					await this.telegram
+						.sendNotification(
+							`<b>⚠️ Peringatan: Lupa Absen Pulang (${dateStr})</b>\n📅 Shift: <b>${escapeTelegramHtml(group.shift.name)}</b> (${group.shift.startTime.slice(0, 5)}–${group.shift.endTime.slice(0, 5)} WIB)\n${tgList}`,
+						)
+						.catch((error) =>
+							this.logger.error(
+								`Telegram missingClockOut failed: ${(error as Error).message}`,
+							),
+						);
+					if (this.openwa?.getSettings().notifyMissingClockOut) {
+						const waList = group.employees
+							.map((emp) => `• ${emp.name}`)
+							.join("\n");
+						await this.openwa
+							.sendGroupNotification(
+								`⚠️ *Peringatan: Lupa Absen Pulang (${dateStr})*\n📅 Shift: *${group.shift.name}* (${group.shift.startTime.slice(0, 5)}–${group.shift.endTime.slice(0, 5)} WIB)\n${waList}`,
+							)
+							.catch((error) =>
+								this.logger.error(
+									`OpenWA missingClockOut group failed: ${(error as Error).message}`,
+								),
+							);
+						for (const [idx, emp] of group.employees.entries()) {
+							if (!emp.whatsappPhone) continue;
+							await this.openwa
+								.sendMissingClockOutReminder(emp, dateStr, idx, group.shift)
+								.catch(() => undefined);
+						}
+					}
+					totalReminded += group.employees.length;
+				},
+			);
+		}
+
+		return { reminded: totalReminded };
 	}
 
 	private async anomalousCheckin() {
