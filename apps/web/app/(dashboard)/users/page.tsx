@@ -47,6 +47,8 @@ export default function UsersPage() {
 	const [search, setSearch] = React.useState("");
 	const [form, setForm] = React.useState(empty);
 	const [showForm, setShowForm] = React.useState(false);
+	const [resetTarget, setResetTarget] = React.useState<User | null>(null);
+	const [resetPassword, setResetPassword] = React.useState("");
 
 	const { data, isLoading } = useQuery<{
 		data: User[];
@@ -78,15 +80,21 @@ export default function UsersPage() {
 	});
 
 	const resetMutation = useMutation({
-		mutationFn: async (id: number) => {
-			const password = window.prompt("Password baru minimal 12 karakter");
+		mutationFn: async ({ id, password }: { id: number; password: string }) => {
 			if (!password || password.length < 12) {
 				throw new Error("Password minimal 12 karakter");
 			}
 			await api.patch(`/users/${id}/reset-password`, { password });
 		},
-		onSuccess: () => toast.success("Password pengguna berhasil direset"),
-		onError: (err: any) => toast.error(err.message || "Gagal mereset password"),
+		onSuccess: () => {
+			setResetTarget(null);
+			setResetPassword("");
+			toast.success("Password pengguna berhasil direset");
+		},
+		onError: (err: any) =>
+			toast.error(
+				err.response?.data?.message || err.message || "Gagal mereset password",
+			),
 	});
 
 	const adminCount = users.filter((u) => u.role === "ADMIN").length;
@@ -215,7 +223,10 @@ export default function UsersPage() {
 											variant="outline"
 											size="sm"
 											className="text-xs gap-1.5"
-											onClick={() => resetMutation.mutate(u.id)}
+											onClick={() => {
+												setResetTarget(u);
+												setResetPassword("");
+											}}
 											title="Reset Password"
 										>
 											<KeyRound className="h-3.5 w-3.5" />
@@ -324,6 +335,69 @@ export default function UsersPage() {
 								onChange={(e) => setForm({ ...form, password: e.target.value })}
 							/>
 						</div>
+					</div>
+				</Modal>
+			)}
+
+			{/* Reset Password Modal */}
+			{resetTarget && (
+				<Modal
+					open={Boolean(resetTarget)}
+					onOpenChange={(open) => {
+						if (!open) {
+							setResetTarget(null);
+							setResetPassword("");
+						}
+					}}
+					title="Reset Password Pengguna"
+					description={`Atur ulang kata sandi untuk ${resetTarget.name} (${resetTarget.email}). Sesi aktif pengguna akan langsung dicabut.`}
+					footer={
+						<div className="flex items-center gap-2">
+							<Button
+								variant="outline"
+								size="sm"
+								onClick={() => {
+									setResetTarget(null);
+									setResetPassword("");
+								}}
+								disabled={resetMutation.isPending}
+							>
+								Batal
+							</Button>
+							<Button
+								variant="primary"
+								size="sm"
+								onClick={() =>
+									resetMutation.mutate({
+										id: resetTarget.id,
+										password: resetPassword,
+									})
+								}
+								disabled={resetMutation.isPending || resetPassword.length < 12}
+							>
+								{resetMutation.isPending ? "Menyimpan..." : "Simpan Password"}
+							</Button>
+						</div>
+					}
+				>
+					<div className="space-y-1.5">
+						<label
+							htmlFor="reset-password-input"
+							className="text-xs font-semibold uppercase tracking-wider text-muted-foreground font-mono"
+						>
+							Password Baru *
+						</label>
+						<Input
+							id="reset-password-input"
+							type="password"
+							autoComplete="new-password"
+							placeholder="Minimal 12 karakter"
+							value={resetPassword}
+							onChange={(e) => setResetPassword(e.target.value)}
+						/>
+						<p className="text-[11px] text-muted-foreground">
+							Minimal 12 karakter. Pengguna harus login ulang setelah reset.
+						</p>
 					</div>
 				</Modal>
 			)}

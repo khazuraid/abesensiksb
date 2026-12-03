@@ -90,6 +90,9 @@ export const employees = pgTable("employees", {
 	// Telegram Chat ID for bot interactions (Self-Service)
 	telegramChatId: varchar("telegram_chat_id", { length: 50 }).unique(),
 
+	// WhatsApp phone number (normalized e.g. 6281234567890) for OpenWA notifications & 2-way bot
+	whatsappPhone: varchar("whatsapp_phone", { length: 30 }).unique(),
+
 	isActive: boolean("is_active").default(true).notNull(),
 
 	createdAt: timestamp("created_at").defaultNow().notNull(),

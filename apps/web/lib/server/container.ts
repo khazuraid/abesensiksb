@@ -19,12 +19,13 @@ import {
 } from "./services";
 
 function redisConnection() {
-	const host = process.env.REDIS_HOST || "localhost";
+	const host = process.env.REDIS_URL || process.env.REDIS_HOST || "localhost";
 	if (host.startsWith("redis://") || host.startsWith("rediss://")) {
 		const url = new URL(host);
 		return {
 			host: url.hostname,
 			port: Number(url.port) || 6379,
+			username: url.username || undefined,
 			password: url.password || undefined,
 			db: Number(url.pathname.slice(1)) || 0,
 			tls: url.protocol === "rediss:" ? {} : undefined,

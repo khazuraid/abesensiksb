@@ -15,6 +15,7 @@ const files = [
 	"migrations/0011_device_block.sql",
 	"migrations/0012_device_info.sql",
 	"migrations/0013_jaspel_ketenagaan.sql",
+	"migrations/0014_whatsapp_openwa.sql",
 ];
 
 async function run() {

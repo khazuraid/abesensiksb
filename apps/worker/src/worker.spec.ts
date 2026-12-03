@@ -3,8 +3,25 @@ import { createHmac } from "node:crypto";
 import test from "node:test";
 import jwt from "jsonwebtoken";
 import { workerCronSchedules } from "./cron.js";
+import {
+	clampInt,
+	computeAntiBanDelayMs,
+	computeTypingDurationMs,
+	formatWhatsAppChatId,
+	isWithinQuietHours,
+	normalizeWhatsappNumber,
+	parseOpenWaIncomingEvent,
+	pickGreeting,
+	verifyOpenWaWebhookSecret,
+} from "./openwa.js";
 import { formatWebhookPayload, processAttendanceJob } from "./processor.js";
-import { authorizeSocket, webhookHeaders } from "./security.js";
+import {
+	authorizeSocket,
+	isPrivateOrReservedIp,
+	isSafeWebhookUrl,
+	webhookHeaders,
+} from "./security.js";
+import { escapeTelegramHtml } from "./telegram.js";
 
 const secret = "test-secret";
 
@@ -27,14 +44,166 @@ test("socket auth rejects missing and invalid JWT", () => {
 	);
 });
 
-test("worker schedules Telegram operational checks in WIB", () => {
+test("worker schedules Telegram and OpenWA operational checks in WIB", () => {
 	assert.deepEqual(workerCronSchedules, {
+		missingClockInReminder: "*/5 * * * *",
 		dailyReport: "30 17 * * *",
-		missingClockOut: "0 22 * * *",
+		missingClockOut: "*/5 * * * *",
 		anomalousCheckin: "0 0,1,2,3,4 * * *",
 		deviceDowntime: "*/10 * * * *",
 		deviceCapacity: "0 12 * * *",
 	});
+});
+
+test("OpenWA anti-ban computes jittered delay, batch cooldown, quiet hours, typing duration, and greeting variations", () => {
+	const cfg = {
+		enabled: true,
+		minDelaySec: 4,
+		maxDelaySec: 12,
+		maxPerHour: 40,
+		maxPerDay: 200,
+		batchSize: 10,
+		batchPauseSec: 60,
+		recipientCooldownSec: 30,
+		quietStart: "21:30",
+		quietEnd: "05:30",
+		checkNumberBeforeSend: true,
+		simulateTyping: true,
+		messageVariation: true,
+	};
+	assert.equal(
+		computeAntiBanDelayMs(cfg, 0, () => 0),
+		4000,
+	);
+	assert.equal(
+		computeAntiBanDelayMs(cfg, 1, () => 0.5),
+		8000,
+	);
+	assert.equal(
+		computeAntiBanDelayMs(cfg, 10, () => 0),
+		64000,
+	);
+	assert.equal(isWithinQuietHours("22:00", "21:30", "05:30"), true);
+	assert.equal(isWithinQuietHours("04:15", "21:30", "05:30"), true);
+	assert.equal(isWithinQuietHours("08:00", "21:30", "05:30"), false);
+	assert.equal(isWithinQuietHours("14:00", "13:00", "15:00"), true);
+	assert.equal(
+		computeTypingDurationMs(20, () => 0),
+		1200,
+	);
+	assert.equal(
+		computeTypingDurationMs(400, () => 1),
+		4500,
+	);
+	assert.equal(
+		computeAntiBanDelayMs({ ...cfg, enabled: false }, 10, () => 0.5),
+		0,
+	);
+	assert.equal(clampInt("999", 40, 5, 500), 500);
+	assert.equal(clampInt("bad", 40, 5, 500), 40);
+	assert.equal(pickGreeting("morning", false, 2), "Halo");
+	assert.notEqual(
+		pickGreeting("morning", true, 0),
+		pickGreeting("morning", true, 1),
+	);
+	assert.equal(pickGreeting("evening", true, 1), "Selamat sore");
+});
+
+test("SSRF webhook guard blocks IPv6 loopback, private IPs, and container hostnames", () => {
+	assert.equal(isSafeWebhookUrl("http://[::1]:8080/hook"), false);
+	assert.equal(isSafeWebhookUrl("http://127.0.0.2/hook"), false);
+	assert.equal(isSafeWebhookUrl("http://169.254.1.1/latest"), false);
+	assert.equal(isSafeWebhookUrl("http://redis:6379/"), false);
+	assert.equal(isPrivateOrReservedIp("::ffff:127.0.0.1"), true);
+	assert.equal(isPrivateOrReservedIp("fe80::1"), true);
+	assert.equal(isSafeWebhookUrl("https://hooks.example.com/adms"), true);
+});
+
+test("Telegram HTML helper escapes markup characters", () => {
+	assert.equal(
+		escapeTelegramHtml('A & B <a href="x">click</a>'),
+		'A &amp; B &lt;a href="x"&gt;click&lt;/a&gt;',
+	);
+});
+
+test("OpenWA phone formatting, webhook secret, and payload parsing work reliably", () => {
+	assert.equal(normalizeWhatsappNumber("0812-3456-7890"), "6281234567890");
+	assert.equal(normalizeWhatsappNumber("+62 812 3456 7890"), "6281234567890");
+	assert.equal(formatWhatsAppChatId("081234567890"), "6281234567890@c.us");
+	assert.equal(
+		formatWhatsAppChatId("120363012345678901@g.us"),
+		"120363012345678901@g.us",
+	);
+	assert.equal(verifyOpenWaWebhookSecret("my-secret", "my-secret"), true);
+	assert.equal(verifyOpenWaWebhookSecret("my-secret", "wrong"), false);
+	const parsed = parseOpenWaIncomingEvent({
+		event: "onMessage",
+		data: {
+			from: "6281234567890@c.us",
+			body: " /absenku ",
+			isGroupMsg: false,
+			fromMe: false,
+		},
+	});
+	assert.deepEqual(parsed, {
+		from: "6281234567890@c.us",
+		chatId: "6281234567890@c.us",
+		senderId: "6281234567890@c.us",
+		body: "/absenku",
+		isGroupMsg: false,
+		fromMe: false,
+	});
+});
+
+test("attendance worker runs checkpointed whatsapp side effect when configured", async () => {
+	const calls: string[] = [];
+	const checkpoints: string[][] = [];
+	await processAttendanceJob(
+		{
+			sn: "SN-1",
+			log: {
+				employeeId: 1,
+				deviceId: 2,
+				timestamp: "2026-08-03T01:02:03.000Z",
+				type: "IN",
+				status: "PRESENT",
+			},
+		},
+		{
+			insert: async () => undefined,
+			findEmployee: async () => ({
+				name: "Fikri",
+				employeeCode: "E1",
+				biometricId: "1",
+				whatsappPhone: "6281234567890",
+				userId: 9,
+			}),
+			findDevice: async () => ({
+				name: "Office",
+				webhookUrl: null,
+				webhookSecret: null,
+			}),
+			forward: async () => undefined,
+			notify: async () => {
+				calls.push("telegram");
+			},
+			notifyWhatsapp: async (data) => {
+				calls.push(`whatsapp:${data.whatsappPhone}`);
+			},
+			emit: (_event, _data, userId) => {
+				calls.push(`socket:${userId}`);
+			},
+			checkpoint: async (completed) => {
+				checkpoints.push([...completed]);
+			},
+		},
+	);
+	assert.deepEqual(calls, ["telegram", "whatsapp:6281234567890", "socket:9"]);
+	assert.deepEqual(checkpoints, [
+		["telegram"],
+		["telegram", "whatsapp"],
+		["telegram", "whatsapp", "socket"],
+	]);
 });
 
 test("webhook signature signs timestamp plus body", () => {

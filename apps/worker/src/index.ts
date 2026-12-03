@@ -1,4 +1,4 @@
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import * as schema from "@adms/database";
 import { db, pool } from "@adms/database";
 import { Queue, Worker } from "bullmq";
@@ -12,17 +12,35 @@ import {
 	workerPort,
 } from "./config.js";
 import { WorkerCron } from "./cron.js";
+import { OpenWaClient, verifyOpenWaWebhookSecret } from "./openwa.js";
 import {
 	type AttendanceLogJob,
 	processAttendanceJob,
 	type WebhookPayload,
 } from "./processor.js";
 import {
+	assertSafeWebhookTarget,
 	authorizeSocket,
-	isSafeWebhookUrl,
 	webhookHeaders,
 } from "./security.js";
 import { TelegramBot } from "./telegram.js";
+
+const MAX_WEBHOOK_BYTES = 262_144;
+
+async function readJsonBody(request: IncomingMessage): Promise<unknown> {
+	const chunks: Buffer[] = [];
+	let total = 0;
+	for await (const chunk of request) {
+		const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+		total += buf.byteLength;
+		if (total > MAX_WEBHOOK_BYTES) {
+			throw new Error("Payload too large");
+		}
+		chunks.push(buf);
+	}
+	if (!total) return null;
+	return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
 
 const healthQueue = new Queue("adms-logs", { connection: redisConnection() });
 const healthRedis = new IORedis({
@@ -30,13 +48,22 @@ const healthRedis = new IORedis({
 	maxRetriesPerRequest: 1,
 });
 let workerState: "starting" | "running" | "draining" = "starting";
+
+const telegram = new TelegramBot(db);
+const openwa = new OpenWaClient(db);
+const workerCron = new WorkerCron(db, telegram, console, openwa);
+
 const httpServer = createServer(async (request, response) => {
-	if (request.url === "/health" || request.url === "/health/live") {
+	const reqUrl = new URL(
+		request.url || "/",
+		`http://${request.headers.host || "localhost"}`,
+	);
+	if (reqUrl.pathname === "/health" || reqUrl.pathname === "/health/live") {
 		response.writeHead(200, { "content-type": "application/json" });
 		response.end(JSON.stringify({ status: "ok", service: "worker" }));
 		return;
 	}
-	if (request.url === "/health/ready") {
+	if (reqUrl.pathname === "/health/ready") {
 		try {
 			if (workerState !== "running") throw new Error(`Worker ${workerState}`);
 			await pool.query("SELECT 1");
@@ -53,6 +80,41 @@ const httpServer = createServer(async (request, response) => {
 						error instanceof Error ? error.message : "dependency unavailable",
 				}),
 			);
+		}
+		return;
+	}
+	if (request.method === "POST" && reqUrl.pathname === "/webhooks/openwa") {
+		try {
+			const cfg = await openwa.refreshSettings(false);
+			if (cfg.webhookSecret) {
+				const provided =
+					(typeof request.headers["x-openwa-secret"] === "string"
+						? request.headers["x-openwa-secret"]
+						: undefined) ||
+					(typeof request.headers.api_key === "string"
+						? request.headers.api_key
+						: undefined) ||
+					reqUrl.searchParams.get("secret") ||
+					undefined;
+				if (!verifyOpenWaWebhookSecret(cfg.webhookSecret, provided)) {
+					response
+						.writeHead(401, { "content-type": "application/json" })
+						.end(JSON.stringify({ error: "Unauthorized webhook" }));
+					return;
+				}
+			}
+			const payload = await readJsonBody(request);
+			const result = await openwa.handleWebhook(payload);
+			response
+				.writeHead(200, { "content-type": "application/json" })
+				.end(JSON.stringify({ ok: true, ...result }));
+		} catch (error) {
+			const message =
+				error instanceof Error ? error.message : "Invalid webhook payload";
+			const status = message === "Payload too large" ? 413 : 400;
+			response
+				.writeHead(status, { "content-type": "application/json" })
+				.end(JSON.stringify({ ok: false, error: message }));
 		}
 		return;
 	}
@@ -80,8 +142,14 @@ io.use((socket, next) => {
 	}
 });
 
-const telegram = new TelegramBot(db);
-const workerCron = new WorkerCron(db, telegram);
+io.on("connection", (socket) => {
+	const user = socket.data.user as { userId: number; role: string } | undefined;
+	if (!user) return;
+	if (user.role === "ADMIN" || user.role === "HRD") {
+		void socket.join("managers");
+	}
+	void socket.join(`user:${user.userId}`);
+});
 
 async function forwardWebhook(
 	url: string,
@@ -89,9 +157,7 @@ async function forwardWebhook(
 	payload: WebhookPayload,
 	idempotencyKey: string,
 ) {
-	if (!isSafeWebhookUrl(url)) {
-		throw new Error(`Blocked unsafe webhook URL: ${url}`);
-	}
+	await assertSafeWebhookTarget(url);
 	const body = JSON.stringify(payload);
 	const timestamp = Math.floor(Date.now() / 1000).toString();
 	const response = await fetch(url, {
@@ -101,6 +167,7 @@ async function forwardWebhook(
 			"idempotency-key": idempotencyKey,
 		},
 		body,
+		redirect: "error",
 		signal: AbortSignal.timeout(10_000),
 	});
 	if (!response.ok) throw new Error(`Webhook HTTP ${response.status}`);
@@ -136,6 +203,8 @@ const queueWorker = new Worker<AttendanceLogJob>(
 						name: schema.employees.name,
 						employeeCode: schema.employees.employeeCode,
 						biometricId: schema.employees.biometricId,
+						whatsappPhone: schema.employees.whatsappPhone,
+						userId: schema.employees.userId,
 					})
 					.from(schema.employees)
 					.where(eq(schema.employees.id, id));
@@ -154,7 +223,13 @@ const queueWorker = new Worker<AttendanceLogJob>(
 			},
 			forward: forwardWebhook,
 			notify: (data) => telegram.sendAttendanceAlert(data),
-			emit: (event, data) => io.emit(event, data),
+			notifyWhatsapp: (data) => openwa.sendAttendanceAlert(data),
+			emit: (event, data, employeeUserId) => {
+				io.to("managers").emit(event, data);
+				if (employeeUserId) {
+					io.to(`user:${employeeUserId}`).emit(event, data);
+				}
+			},
 			checkpoint: async (completedEffects) => {
 				const completed = completedEffects.at(-1);
 				if (completed)
@@ -184,6 +259,7 @@ queueWorker.on("failed", (job, error) => {
 });
 
 await telegram.start();
+await openwa.refreshSettings(true);
 void queueWorker.run().catch((error) => {
 	console.error(`Queue worker stopped: ${(error as Error).message}`);
 	workerState = "starting";

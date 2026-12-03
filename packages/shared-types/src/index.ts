@@ -40,6 +40,7 @@ export const EmployeeSchema = z.object({
 		.optional(),
 	biometricId: z.string().nullable().optional(),
 	biometricSyncedAt: z.date().nullable().optional(),
+	whatsappPhone: z.string().trim().max(30).nullable().optional(),
 	isActive: z.boolean().default(true),
 	createdAt: z.date(),
 	updatedAt: z.date(),

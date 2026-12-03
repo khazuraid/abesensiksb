@@ -3,9 +3,16 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { ApiError, handle, parseWith } from "@/lib/server/api";
-import { readSession, sessionCookieOptions } from "@/lib/server/auth";
-import { auth, users } from "@/lib/server/container";
-import { loginRateLimiter } from "@/lib/server/login-rate-limit";
+import {
+	createToken,
+	readSession,
+	sessionCookieOptions,
+} from "@/lib/server/auth";
+import { audit, auth, users } from "@/lib/server/container";
+import {
+	extractClientIp,
+	loginRateLimiter,
+} from "@/lib/server/login-rate-limit";
 
 const profileSchema = z
 	.object({
@@ -21,14 +28,31 @@ const passwordSchema = z.object({
 export async function POST(request: NextRequest) {
 	return handle(request, async ({ body }) => {
 		const data = parseWith(LoginSchema, body);
-		const ip =
-			request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-			request.headers.get("x-real-ip") ||
-			"unknown";
+		const ip = extractClientIp(request);
 		const key = `${ip}:${data.email.toLowerCase()}`;
-		await loginRateLimiter.check(key);
-		const result = await auth.login(data);
-		await loginRateLimiter.reset(key);
+		await loginRateLimiter.check(key, data.email);
+		let result: Awaited<ReturnType<typeof auth.login>>;
+		try {
+			result = await auth.login(data);
+		} catch (error) {
+			await audit
+				.record({
+					action: "LOGIN_FAILED",
+					target: "auth",
+					details: { email: data.email.toLowerCase(), ip },
+				})
+				.catch(() => undefined);
+			throw error;
+		}
+		await loginRateLimiter.reset(key, data.email);
+		await audit
+			.record({
+				userId: result.user.id,
+				action: "LOGIN",
+				target: "auth",
+				details: { ip },
+			})
+			.catch(() => undefined);
 		const response = NextResponse.json(result);
 		response.cookies.set(
 			"token",
@@ -60,11 +84,26 @@ export async function PATCH(request: NextRequest) {
 		const action = request.nextUrl.searchParams.get("action") ?? "profile";
 		if (action === "password") {
 			const data = parseWith(passwordSchema, body);
-			return auth.changePassword(
+			const result = await auth.changePassword(
 				session.userId,
 				data.currentPassword,
 				data.newPassword,
 			);
+			const refreshed = await users.findOne(session.userId);
+			const response = NextResponse.json(result);
+			if (refreshed) {
+				response.cookies.set(
+					"token",
+					createToken({
+						userId: refreshed.id,
+						email: refreshed.email,
+						role: refreshed.role,
+						sessionVersion: refreshed.sessionVersion,
+					}),
+					sessionCookieOptions(request),
+				);
+			}
+			return response;
 		}
 		return users.update(session.userId, parseWith(profileSchema, body));
 	});
@@ -73,7 +112,12 @@ export async function PATCH(request: NextRequest) {
 export async function DELETE(request: NextRequest) {
 	return handle(request, async () => {
 		const response = NextResponse.json({ message: "Logged out" });
-		response.cookies.set("token", "", { httpOnly: true, path: "/", maxAge: 0 });
+		response.cookies.set("token", "", {
+			...sessionCookieOptions(request),
+			httpOnly: true,
+			path: "/",
+			maxAge: 0,
+		});
 		return response;
 	});
 }

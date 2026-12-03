@@ -1,7 +1,20 @@
+import { jwtVerify } from "jose";
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 
-export function middleware(request: NextRequest) {
+async function hasValidJwt(token: string | undefined): Promise<boolean> {
+	if (!token) return false;
+	const secret = process.env.JWT_SECRET;
+	if (!secret) return false;
+	try {
+		await jwtVerify(token, new TextEncoder().encode(secret));
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+export async function middleware(request: NextRequest) {
 	const token = request.cookies.get("token")?.value;
 	const { pathname } = request.nextUrl;
 	const requestHeaders = new Headers(request.headers);
@@ -21,12 +34,23 @@ export function middleware(request: NextRequest) {
 		NextResponse.next({ request: { headers: requestHeaders } });
 
 	if (pathname === "/login") {
-		if (token) return NextResponse.redirect(new URL("/dashboard", request.url));
-		return next();
+		if (token && (await hasValidJwt(token))) {
+			return NextResponse.redirect(new URL("/dashboard", request.url));
+		}
+		const response = next();
+		if (token) {
+			response.cookies.set("token", "", {
+				httpOnly: true,
+				path: "/",
+				maxAge: 0,
+			});
+		}
+		return response;
 	}
 	if (
 		pathname === "/" ||
 		pathname.startsWith("/api/public/") ||
+		pathname.startsWith("/api/webhooks/") ||
 		pathname === "/api/health-db" ||
 		pathname === "/api/auth" ||
 		pathname === "/api/auth/login" ||

@@ -5,11 +5,15 @@ import { z } from "zod";
 import { ApiError, handle, parseWith } from "@/lib/server/api";
 import {
 	createSocketToken,
+	createToken,
 	readSession,
 	sessionCookieOptions,
 } from "@/lib/server/auth";
-import { auth, users } from "@/lib/server/container";
-import { loginRateLimiter } from "@/lib/server/login-rate-limit";
+import { audit, auth, users } from "@/lib/server/container";
+import {
+	extractClientIp,
+	loginRateLimiter,
+} from "@/lib/server/login-rate-limit";
 
 const profileSchema = z
 	.object({
@@ -54,11 +58,34 @@ export async function PATCH(
 			throw new ApiError(401, "Sesi tidak berlaku lagi");
 		if (action === "password") {
 			const data = parseWith(passwordSchema, body);
-			return auth.changePassword(
+			const result = await auth.changePassword(
 				session.userId,
 				data.currentPassword,
 				data.newPassword,
 			);
+			await audit
+				.record({
+					userId: session.userId,
+					action: "CHANGE_PASSWORD",
+					target: "auth",
+					details: { ip: extractClientIp(request) },
+				})
+				.catch(() => undefined);
+			const refreshed = await users.findOne(session.userId);
+			const response = NextResponse.json(result);
+			if (refreshed) {
+				response.cookies.set(
+					"token",
+					createToken({
+						userId: refreshed.id,
+						email: refreshed.email,
+						role: refreshed.role,
+						sessionVersion: refreshed.sessionVersion,
+					}),
+					sessionCookieOptions(request),
+				);
+			}
+			return response;
 		}
 		if (action === "profile")
 			return users.update(session.userId, parseWith(profileSchema, body));
@@ -74,14 +101,31 @@ export async function POST(
 		const { action } = await context.params;
 		if (action === "login") {
 			const data = parseWith(LoginSchema, body);
-			const ip =
-				request.headers.get("x-real-ip") ||
-				request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-				"unknown";
+			const ip = extractClientIp(request);
 			const key = `${ip}:${data.email.toLowerCase()}`;
-			await loginRateLimiter.check(key);
-			const result = await auth.login(data);
-			await loginRateLimiter.reset(key);
+			await loginRateLimiter.check(key, data.email);
+			let result: Awaited<ReturnType<typeof auth.login>>;
+			try {
+				result = await auth.login(data);
+			} catch (error) {
+				await audit
+					.record({
+						action: "LOGIN_FAILED",
+						target: "auth",
+						details: { email: data.email.toLowerCase(), ip },
+					})
+					.catch(() => undefined);
+				throw error;
+			}
+			await loginRateLimiter.reset(key, data.email);
+			await audit
+				.record({
+					userId: result.user.id,
+					action: "LOGIN",
+					target: "auth",
+					details: { ip },
+				})
+				.catch(() => undefined);
 			const response = NextResponse.json(result);
 			response.cookies.set(
 				"token",
@@ -91,8 +135,24 @@ export async function POST(
 			return response;
 		}
 		if (action !== "logout") throw new ApiError(404, "Route not found");
+		try {
+			const session = await readSession(request);
+			await audit.record({
+				userId: session.userId,
+				action: "LOGOUT",
+				target: "auth",
+				details: { ip: extractClientIp(request) },
+			});
+		} catch {
+			// Ignore expired/missing session on logout
+		}
 		const response = NextResponse.json({ message: "Logged out" });
-		response.cookies.set("token", "", { httpOnly: true, path: "/", maxAge: 0 });
+		response.cookies.set("token", "", {
+			...sessionCookieOptions(request),
+			httpOnly: true,
+			path: "/",
+			maxAge: 0,
+		});
 		return response;
 	});
 }

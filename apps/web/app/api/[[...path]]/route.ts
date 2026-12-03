@@ -37,7 +37,19 @@ import {
 	shifts,
 	users,
 } from "@/lib/server/container";
-import { selfCheckRateLimiter } from "@/lib/server/login-rate-limit";
+import {
+	extractClientIp,
+	publicSearchRateLimiter,
+	selfCheckRateLimiter,
+} from "@/lib/server/login-rate-limit";
+import {
+	getOpenWaStatus,
+	loadOpenWaConfig,
+	notifyOpenWaLeaveCreated,
+	notifyOpenWaLeaveReviewed,
+	sendOpenWaTestMessage,
+	verifySecretConstantTime,
+} from "@/lib/server/openwa";
 
 export const runtime = "nodejs";
 const admin = ["ADMIN"] as const;
@@ -65,7 +77,7 @@ const bulkShiftSchema = z
 		},
 	);
 const leaveSchema = z.object({
-	employeeId: z.number().int().positive(),
+	employeeId: z.number().int().positive().optional(),
 	type: z.enum(["ANNUAL", "SICK", "PERMISSION", "MATERNITY", "OTHER"]),
 	startDate: z.string().date(),
 	endDate: z.string().date(),
@@ -217,6 +229,7 @@ export async function GET(request: NextRequest) {
 				return { name: await settings.getInstitutionName() };
 			}
 			if (path[1] === "self-check" && path[2] === "employees") {
+				await publicSearchRateLimiter.check(extractClientIp(request));
 				const q = request.nextUrl.searchParams.get("q") ?? "";
 				return { data: await reports.searchPublicEmployees(q) };
 			}
@@ -229,7 +242,7 @@ export async function GET(request: NextRequest) {
 			case "users":
 				requireRole(user, [...admin]);
 				return path[1]
-					? users.findOne(idAt(path))
+					? users.findPublicOne(idAt(path))
 					: users.findAll(pageParams(request));
 			case "audit-logs":
 				requireRole(user, [...admin]);
@@ -343,6 +356,10 @@ export async function GET(request: NextRequest) {
 			case "settings":
 				requireRole(user, [...admin]);
 				return settings.getAll();
+			case "openwa":
+				requireRole(user, [...admin]);
+				if (path[1] === "status") return getOpenWaStatus(settings);
+				break;
 		}
 		throw new ApiError(404, "Route not found");
 	});
@@ -356,17 +373,43 @@ export async function POST(request: NextRequest) {
 			path[1] === "self-check" &&
 			path[2] === "verify"
 		) {
-			const ip =
-				request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-				request.headers.get("x-real-ip") ||
-				"unknown";
-			await selfCheckRateLimiter.check(ip);
+			const ip = extractClientIp(request);
 			const data = parseWith(selfCheckVerifySchema, body);
+			await selfCheckRateLimiter.check(ip, data.employeeId);
 			const institutionName = await settings.getInstitutionName();
 			return reports.verifyEmployeeSelfCheck({
 				...data,
 				institutionName,
 			});
+		}
+		if (path[0] === "webhooks" && path[1] === "openwa") {
+			const cfg = await loadOpenWaConfig(settings);
+			if (cfg.webhookSecret) {
+				const provided =
+					request.headers.get("x-openwa-secret") ||
+					request.headers.get("api_key") ||
+					request.nextUrl.searchParams.get("secret");
+				if (!verifySecretConstantTime(cfg.webhookSecret, provided)) {
+					throw new ApiError(401, "Unauthorized webhook");
+				}
+			}
+			const workerPort = Number(process.env.WORKER_PORT) || 8888;
+			const workerBase = (
+				process.env.WORKER_INTERNAL_URL || `http://127.0.0.1:${workerPort}`
+			).replace(/\/+$/, "");
+			const res = await fetch(`${workerBase}/webhooks/openwa`, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					...(cfg.webhookSecret
+						? { "x-openwa-secret": cfg.webhookSecret }
+						: {}),
+				},
+				body: JSON.stringify(body ?? {}),
+				signal: AbortSignal.timeout(10_000),
+			});
+			if (!res.ok) throw new ApiError(res.status, "Worker webhook error");
+			return res.json();
 		}
 		const user = await readValidSession(request);
 		switch (path[0]) {
@@ -510,8 +553,21 @@ export async function POST(request: NextRequest) {
 					user.role === "USER"
 						? await resolveEmployeeId(user)
 						: data.employeeId;
-				return audited(user.userId, "CREATE", "leaves", { employeeId }, () =>
-					leaves.create({ ...data, employeeId }),
+				if (!employeeId) {
+					throw new ApiError(400, "Pegawai wajib dipilih");
+				}
+				return audited(
+					user.userId,
+					"CREATE",
+					"leaves",
+					{ employeeId },
+					async () => {
+						const created = await leaves.create({ ...data, employeeId });
+						if (created) {
+							void notifyOpenWaLeaveCreated(settings, created);
+						}
+						return created;
+					},
 				);
 			}
 			case "attendance-corrections":
@@ -560,6 +616,21 @@ export async function POST(request: NextRequest) {
 							operasional: data.operasional,
 							namaPuskesmas: data.namaPuskesmas,
 						}),
+					);
+				}
+				break;
+			case "openwa":
+				requireRole(user, [...admin]);
+				if (path[1] === "test") {
+					const data = parseWith(
+						z.object({
+							to: z.string().trim().min(5).max(100),
+							message: z.string().max(1000).optional(),
+						}),
+						body,
+					);
+					return audited(user.userId, "TEST", "openwa", { to: data.to }, () =>
+						sendOpenWaTestMessage(settings, data.to, data.message),
 					);
 				}
 				break;
@@ -680,18 +751,29 @@ export async function PATCH(request: NextRequest) {
 				}
 				if (path[2] === "approve" || path[2] === "reject") {
 					const data = parseWith(reviewSchema, body ?? {});
+					const nextStatus = path[2] === "approve" ? "APPROVED" : "REJECTED";
 					return audited(
 						user.userId,
 						path[2].toUpperCase(),
 						"leaves",
 						{ id: idAt(path) },
-						() =>
-							leaves.setStatus(
+						async () => {
+							const updated = await leaves.setStatus(
 								idAt(path),
 								user.userId,
-								path[2] === "approve" ? "APPROVED" : "REJECTED",
+								nextStatus,
 								data.rejectionReason,
-							),
+							);
+							if (updated) {
+								void notifyOpenWaLeaveReviewed(
+									settings,
+									updated,
+									nextStatus,
+									data.rejectionReason,
+								);
+							}
+							return updated;
+						},
 					);
 				}
 				break;
@@ -758,12 +840,13 @@ export async function PUT(request: NextRequest) {
 		const user = await readValidSession(request);
 		if (path[0] === "settings") {
 			requireRole(user, [...admin]);
+			const parsed = parseWith(z.record(z.string(), z.string()), body);
 			return audited(
 				user.userId,
 				"UPDATE",
 				"settings",
-				{ keys: Object.keys(body as object) },
-				() => settings.setBulk(z.record(z.string(), z.string()).parse(body)),
+				{ keys: Object.keys(parsed) },
+				() => settings.setBulk(parsed),
 			);
 		}
 		requireRole(user, [...managers]);

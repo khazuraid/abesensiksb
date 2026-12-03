@@ -1,5 +1,5 @@
 import * as schema from "@adms/database";
-import { and, between, eq, gte, lte, sql } from "drizzle-orm";
+import { and, between, eq, gte, inArray, lte, sql } from "drizzle-orm";
 
 type Db = typeof schema.db;
 type Logger = Pick<Console, "error" | "info" | "warn">;
@@ -22,25 +22,66 @@ type TelegramUpdate = {
 	};
 };
 
+export function escapeTelegramHtml(value: string): string {
+	return value
+		.replace(/&/g, "&amp;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;");
+}
+
+function wibDateStr(now = new Date()): string {
+	return new Intl.DateTimeFormat("en-CA", {
+		timeZone: "Asia/Jakarta",
+	}).format(now);
+}
+
+function wibDayRange(now = new Date()) {
+	const dateStr = wibDateStr(now);
+	const start = new Date(`${dateStr}T00:00:00+07:00`);
+	return { dateStr, start, end: new Date(start.getTime() + 86_400_000 - 1) };
+}
+
+function wibMonthRange(now = new Date()) {
+	const dateStr = wibDateStr(now);
+	const [y = 2026, m = 1] = dateStr.split("-").map(Number);
+	const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
+	const mm = String(m).padStart(2, "0");
+	const dd = String(daysInMonth).padStart(2, "0");
+	return {
+		start: new Date(`${y}-${mm}-01T00:00:00+07:00`),
+		end: new Date(`${y}-${mm}-${dd}T23:59:59.999+07:00`),
+	};
+}
+
 export class TelegramBot {
 	private offset = 0;
 	private polling = false;
 	private token = "";
 	private chatId = "";
+	private notifyAttendance = true;
+	private notifyDeviceOffline = true;
+	private lastSettingsRefresh = 0;
 
 	constructor(
 		private db: Db,
 		private logger: Logger = console,
 	) {}
 
-	async refreshSettings() {
+	isDeviceOfflineNotificationEnabled() {
+		return this.notifyDeviceOffline;
+	}
+
+	async refreshSettings(force = true) {
+		const now = Date.now();
+		if (!force && now - this.lastSettingsRefresh < 30_000) return;
+		this.lastSettingsRefresh = now;
 		let rows: { key: string; value: string | null }[] = [];
 		try {
 			rows = await this.db
 				.select({ key: schema.settings.key, value: schema.settings.value })
 				.from(schema.settings)
 				.where(
-					sql`${schema.settings.key} in ('TELEGRAM_TOKEN', 'TELEGRAM_CHAT_ID')`,
+					sql`${schema.settings.key} in ('TELEGRAM_TOKEN', 'TELEGRAM_CHAT_ID', 'TELEGRAM_NOTIFY_ATTENDANCE', 'TELEGRAM_NOTIFY_DEVICE_OFFLINE')`,
 				);
 		} catch (error) {
 			this.logger.warn(
@@ -50,28 +91,45 @@ export class TelegramBot {
 		const settings = Object.fromEntries(
 			rows.map((row) => [row.key, row.value ?? ""]),
 		);
-		this.token = settings.TELEGRAM_TOKEN || process.env.TELEGRAM_TOKEN || "";
+		const nextToken =
+			settings.TELEGRAM_TOKEN || process.env.TELEGRAM_TOKEN || "";
+		const becameConfigured = !this.token && Boolean(nextToken);
+		this.token = nextToken;
 		this.chatId =
 			settings.TELEGRAM_CHAT_ID || process.env.TELEGRAM_CHAT_ID || "";
+		this.notifyAttendance = settings.TELEGRAM_NOTIFY_ATTENDANCE !== "false";
+		this.notifyDeviceOffline =
+			settings.TELEGRAM_NOTIFY_DEVICE_OFFLINE !== "false";
+		if (becameConfigured && !this.polling) {
+			void this.start();
+		}
 	}
 
 	async start() {
-		await this.refreshSettings();
+		await this.refreshSettings(true);
 		if (!this.token) {
 			this.logger.warn("Telegram bot disabled (no token configured)");
 			return;
 		}
-		await this.apiCall("setMyCommands", {
-			commands: [
-				{ command: "start", description: "Menu utama" },
-				{ command: "dashboard", description: "Ringkasan hari ini" },
-				{ command: "bind", description: "Hubungkan NIP" },
-				{ command: "absenku", description: "Cek absen pribadi" },
-				{ command: "izin", description: "Ajukan izin" },
-			],
-		});
-		this.polling = true;
-		void this.poll();
+		try {
+			await this.apiCall("setMyCommands", {
+				commands: [
+					{ command: "start", description: "Menu utama" },
+					{ command: "dashboard", description: "Ringkasan hari ini" },
+					{ command: "bind", description: "Hubungkan NIP" },
+					{ command: "absenku", description: "Cek absen pribadi" },
+					{ command: "izin", description: "Ajukan izin" },
+				],
+			});
+		} catch (error) {
+			this.logger.warn(
+				`Telegram setMyCommands failed: ${(error as Error).message}`,
+			);
+		}
+		if (!this.polling) {
+			this.polling = true;
+			void this.poll();
+		}
 	}
 
 	stop() {
@@ -80,8 +138,11 @@ export class TelegramBot {
 
 	async sendNotification(message: string, chatId = this.chatId) {
 		if (!this.token || !chatId) return;
+		const parsedChatId = /^-?\d+$/.test(chatId.trim())
+			? Number(chatId.trim())
+			: chatId.trim();
 		await this.apiCall("sendMessage", {
-			chat_id: Number(chatId),
+			chat_id: parsedChatId,
 			text: message,
 			parse_mode: "HTML",
 		});
@@ -94,14 +155,20 @@ export class TelegramBot {
 		status: string;
 		device: string;
 	}) {
+		await this.refreshSettings(false);
+		if (!this.notifyAttendance) return;
 		const icon = data.type === "IN" ? "✅" : "🚪";
 		const statusIcon = data.status === "LATE" ? " ⚠️" : "";
 		await this.sendNotification(`<b>${icon} Absensi Baru</b>
 ━━━━━━━━━━━━━━━━━━━━━
-👤 <b>${data.name}</b>
-🕒 ${data.time}
+👤 <b>${escapeTelegramHtml(data.name)}</b>
+🕒 ${escapeTelegramHtml(data.time)}
 🏷️ ${data.type === "IN" ? "Masuk" : "Keluar"}${statusIcon}
-📍 ${data.device}`);
+📍 ${escapeTelegramHtml(data.device)}`);
+	}
+
+	private isAdminChat(chatId: number): boolean {
+		return Boolean(this.chatId && String(chatId) === this.chatId.trim());
 	}
 
 	private async poll() {
@@ -141,6 +208,12 @@ export class TelegramBot {
 			case "/menu":
 				return this.sendMenu(chatId);
 			case "/dashboard":
+				if (!this.isAdminChat(chatId)) {
+					return this.sendNotification(
+						"🔒 Perintah /dashboard hanya tersedia di grup/chat admin resmi.",
+						String(chatId),
+					);
+				}
 				return this.sendNotification(await this.dashboard(), String(chatId));
 			case "/bind":
 				return this.bind(chatId, args[0]);
@@ -159,6 +232,12 @@ export class TelegramBot {
 		});
 		const chatId = callback.message.chat.id;
 		if (callback.data === "act_dashboard") {
+			if (!this.isAdminChat(chatId)) {
+				return this.sendNotification(
+					"🔒 Dashboard hanya dapat diakses melalui grup/chat admin resmi.",
+					String(chatId),
+				);
+			}
 			return this.sendNotification(await this.dashboard(), String(chatId));
 		}
 		if (callback.data === "act_bind") {
@@ -200,7 +279,7 @@ export class TelegramBot {
 	}
 
 	private async dashboard() {
-		const { start, end } = this.todayRange();
+		const { start, end } = wibDayRange();
 		const [employees] = await this.db
 			.select({ count: sql<number>`count(*)` })
 			.from(schema.employees)
@@ -236,21 +315,37 @@ export class TelegramBot {
 				chatId,
 				"Silakan balas pesan ini dengan NIP Anda:",
 			);
+		const [alreadyBound] = await this.db
+			.select({ id: schema.employees.id, name: schema.employees.name })
+			.from(schema.employees)
+			.where(eq(schema.employees.telegramChatId, String(chatId)));
+		if (alreadyBound) {
+			return this.sendNotification(
+				`⚠️ Akun Telegram ini sudah terhubung dengan <b>${escapeTelegramHtml(alreadyBound.name)}</b>. Hubungi admin untuk perubahan ikatan.`,
+				String(chatId),
+			);
+		}
 		const [employee] = await this.db
 			.select()
 			.from(schema.employees)
 			.where(eq(schema.employees.employeeCode, employeeCode));
 		if (!employee)
 			return this.sendNotification(
-				`❌ Pegawai dengan NIP <b>${employeeCode}</b> tidak ditemukan.`,
+				`❌ Pegawai dengan NIP <b>${escapeTelegramHtml(employeeCode)}</b> tidak ditemukan.`,
 				String(chatId),
 			);
+		if (employee.telegramChatId && employee.telegramChatId !== String(chatId)) {
+			return this.sendNotification(
+				"🔒 NIP ini sudah terhubung ke akun Telegram lain. Hubungi admin untuk reset ikatan.",
+				String(chatId),
+			);
+		}
 		await this.db
 			.update(schema.employees)
 			.set({ telegramChatId: String(chatId), updatedAt: new Date() })
 			.where(eq(schema.employees.id, employee.id));
 		return this.sendNotification(
-			`✅ Akun Telegram terhubung dengan <b>${employee.name}</b>.`,
+			`✅ Akun Telegram terhubung dengan <b>${escapeTelegramHtml(employee.name)}</b>.`,
 			String(chatId),
 		);
 	}
@@ -265,37 +360,38 @@ export class TelegramBot {
 				"⚠️ Akun belum terhubung. Gunakan /bind [NIP].",
 				String(chatId),
 			);
-		const now = new Date();
+		const { start, end } = wibMonthRange();
 		const logs = await this.db
 			.select()
 			.from(schema.attendanceLogs)
 			.where(
 				and(
 					eq(schema.attendanceLogs.employeeId, employee.id),
-					gte(
-						schema.attendanceLogs.timestamp,
-						new Date(now.getFullYear(), now.getMonth(), 1),
-					),
-					lte(
-						schema.attendanceLogs.timestamp,
-						new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59),
-					),
+					gte(schema.attendanceLogs.timestamp, start),
+					lte(schema.attendanceLogs.timestamp, end),
 				),
 			);
-		const present = new Set(logs.map((log) => log.timestamp.getDate())).size;
+		const present = new Set(logs.map((log) => wibDateStr(log.timestamp))).size;
 		const late = logs.filter((log) => log.status === "LATE").length;
 		return this.sendNotification(
-			`👤 <b>Halo, ${employee.name}</b>\n━━━━━━━━━━━━━━━━━━━━━\n✅ Kehadiran: <b>${present} hari</b>\n⚠️ Terlambat: <b>${late} kali</b>`,
+			`👤 <b>Halo, ${escapeTelegramHtml(employee.name)}</b>\n━━━━━━━━━━━━━━━━━━━━━\n✅ Kehadiran: <b>${present} hari</b>\n⚠️ Terlambat: <b>${late} kali</b>`,
 			String(chatId),
 		);
 	}
 
 	private async requestLeave(chatId: number, reason: string) {
-		if (!reason)
+		const trimmedReason = reason.trim();
+		if (!trimmedReason)
 			return this.forceReply(
 				chatId,
 				"Silakan balas pesan ini dengan alasan/keterangan izin Anda:",
 			);
+		if (trimmedReason.length > 500) {
+			return this.sendNotification(
+				"⚠️ Alasan izin maksimal 500 karakter.",
+				String(chatId),
+			);
+		}
 		const [employee] = await this.db
 			.select()
 			.from(schema.employees)
@@ -305,18 +401,52 @@ export class TelegramBot {
 				"⚠️ Akun belum terhubung. Gunakan /bind [NIP].",
 				String(chatId),
 			);
-		const now = new Date();
-		const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+		const today = wibDateStr();
+		const [year = 2026, month = 1] = today.split("-").map(Number);
+		const [lockedFund] = await this.db
+			.select({ status: schema.jaspelFunds.status })
+			.from(schema.jaspelFunds)
+			.where(
+				and(
+					eq(schema.jaspelFunds.month, month),
+					eq(schema.jaspelFunds.year, year),
+				),
+			)
+			.limit(1);
+		if (lockedFund && lockedFund.status !== "DRAFT") {
+			return this.sendNotification(
+				"⚠️ Periode Jaspel bulan ini sudah dikunci. Hubungi HRD/Admin.",
+				String(chatId),
+			);
+		}
+		const overlap = await this.db
+			.select({ id: schema.leaves.id })
+			.from(schema.leaves)
+			.where(
+				and(
+					eq(schema.leaves.employeeId, employee.id),
+					inArray(schema.leaves.status, ["PENDING", "APPROVED"]),
+					lte(schema.leaves.startDate, today),
+					gte(schema.leaves.endDate, today),
+				),
+			)
+			.limit(1);
+		if (overlap.length > 0) {
+			return this.sendNotification(
+				"⚠️ Anda sudah memiliki pengajuan izin/cuti aktif untuk hari ini.",
+				String(chatId),
+			);
+		}
 		await this.db.insert(schema.leaves).values({
 			employeeId: employee.id,
 			type: "PERMISSION",
 			startDate: today,
 			endDate: today,
-			reason,
+			reason: trimmedReason,
 			status: "PENDING",
 		});
 		await this.sendNotification(
-			`📨 <b>PENGAJUAN IZIN BARU</b>\n👤 ${employee.name}\n📝 ${reason}\n📅 ${today}`,
+			`📨 <b>PENGAJUAN IZIN BARU</b>\n👤 ${escapeTelegramHtml(employee.name)}\n📝 ${escapeTelegramHtml(trimmedReason)}\n📅 ${today}`,
 		);
 		return this.sendNotification(
 			"✅ Pengajuan izin berhasil dikirim.",
@@ -331,12 +461,6 @@ export class TelegramBot {
 			parse_mode: "HTML",
 			reply_markup: { force_reply: true, selective: true },
 		});
-	}
-
-	private todayRange() {
-		const now = new Date();
-		const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-		return { start, end: new Date(start.getTime() + 86_400_000 - 1) };
 	}
 
 	private async apiCall<T = unknown>(

@@ -96,6 +96,8 @@ export default function LeavesPage() {
 	const [summarySearch, setSummarySearch] = React.useState("");
 	const [showForm, setShowForm] = React.useState(false);
 	const [showQuotaModal, setShowQuotaModal] = React.useState(false);
+	const [rejectTarget, setRejectTarget] = React.useState<Leave | null>(null);
+	const [rejectionReason, setRejectionReason] = React.useState("");
 	const [quotaForm, setQuotaForm] =
 		React.useState<LeaveQuotas>(ASN_DEFAULT_QUOTAS);
 	const [form, setForm] = React.useState({
@@ -162,8 +164,11 @@ export default function LeavesPage() {
 	const createMutation = useMutation({
 		mutationFn: async (data: typeof form) => {
 			await api.post("/leaves", {
-				...data,
-				employeeId: Number(data.employeeId),
+				type: data.type,
+				startDate: data.startDate,
+				endDate: data.endDate,
+				reason: data.reason || undefined,
+				...(data.employeeId ? { employeeId: Number(data.employeeId) } : {}),
 			});
 		},
 		onSuccess: () => {
@@ -196,17 +201,29 @@ export default function LeavesPage() {
 			queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
 			toast.success("Pengajuan cuti disetujui");
 		},
+		onError: (err: any) => {
+			toast.error(
+				err.response?.data?.message || "Gagal menyetujui pengajuan cuti",
+			);
+		},
 	});
 
 	const rejectMutation = useMutation({
-		mutationFn: async (id: number) => {
-			await api.patch(`/leaves/${id}/reject`);
+		mutationFn: async ({ id, reason }: { id: number; reason: string }) => {
+			await api.patch(`/leaves/${id}/reject`, { rejectionReason: reason });
 		},
 		onSuccess: () => {
 			queryClient.invalidateQueries({ queryKey: ["leaves"] });
 			queryClient.invalidateQueries({ queryKey: ["leaves-summary"] });
 			queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
+			setRejectTarget(null);
+			setRejectionReason("");
 			toast.info("Pengajuan cuti ditolak");
+		},
+		onError: (err: any) => {
+			toast.error(
+				err.response?.data?.message || "Gagal menolak pengajuan cuti",
+			);
 		},
 	});
 
@@ -218,6 +235,11 @@ export default function LeavesPage() {
 			queryClient.invalidateQueries({ queryKey: ["leaves"] });
 			queryClient.invalidateQueries({ queryKey: ["leaves-summary"] });
 			toast.success("Data cuti dihapus");
+		},
+		onError: (err: any) => {
+			toast.error(
+				err.response?.data?.message || "Gagal menghapus pengajuan cuti",
+			);
 		},
 	});
 
@@ -516,43 +538,50 @@ export default function LeavesPage() {
 										</Badge>
 									</TableCell>
 									<TableCell className="text-right">
-										<div className="flex items-center justify-end gap-1">
-											{leave.status === "PENDING" && (
-												<>
-													<Button
-														variant="ghost"
-														size="icon"
-														className="h-8 w-8 text-emerald-600 hover:bg-emerald-50"
-														onClick={() => approveMutation.mutate(leave.id)}
-														title="Setujui"
-													>
-														<Check className="h-4 w-4" />
-													</Button>
-													<Button
-														variant="ghost"
-														size="icon"
-														className="h-8 w-8 text-amber-600 hover:bg-amber-50"
-														onClick={() => rejectMutation.mutate(leave.id)}
-														title="Tolak"
-													>
-														<XIcon className="h-4 w-4" />
-													</Button>
-												</>
-											)}
-											<Button
-												variant="ghost"
-												size="icon"
-												className="h-8 w-8 text-muted-foreground hover:text-destructive"
-												onClick={() => {
-													if (confirm("Hapus permohonan cuti ini?")) {
-														deleteMutation.mutate(leave.id);
-													}
-												}}
-												title="Hapus"
-											>
-												<Trash2 className="h-3.5 w-3.5" />
-											</Button>
-										</div>
+										{isManager ? (
+											<div className="flex items-center justify-end gap-1">
+												{leave.status === "PENDING" && (
+													<>
+														<Button
+															variant="ghost"
+															size="icon"
+															className="h-8 w-8 text-emerald-600 hover:bg-emerald-50"
+															onClick={() => approveMutation.mutate(leave.id)}
+															title="Setujui"
+														>
+															<Check className="h-4 w-4" />
+														</Button>
+														<Button
+															variant="ghost"
+															size="icon"
+															className="h-8 w-8 text-amber-600 hover:bg-amber-50"
+															onClick={() => {
+																setRejectTarget(leave);
+																setRejectionReason("");
+															}}
+															title="Tolak"
+														>
+															<XIcon className="h-4 w-4" />
+														</Button>
+													</>
+												)}
+												<Button
+													variant="ghost"
+													size="icon"
+													className="h-8 w-8 text-muted-foreground hover:text-destructive"
+													onClick={() => {
+														if (confirm("Hapus permohonan cuti ini?")) {
+															deleteMutation.mutate(leave.id);
+														}
+													}}
+													title="Hapus"
+												>
+													<Trash2 className="h-3.5 w-3.5" />
+												</Button>
+											</div>
+										) : (
+											<span className="text-xs text-muted-foreground">—</span>
+										)}
 									</TableCell>
 								</TableRow>
 							))
@@ -591,7 +620,7 @@ export default function LeavesPage() {
 								onClick={() => createMutation.mutate(form)}
 								disabled={
 									createMutation.isPending ||
-									!form.employeeId ||
+									(isManager && !form.employeeId) ||
 									!form.startDate ||
 									!form.endDate
 								}
@@ -711,6 +740,68 @@ export default function LeavesPage() {
 								placeholder="Contoh: Keperluan keluarga mendesak"
 							/>
 						</div>
+					</div>
+				</Modal>
+			)}
+
+			{/* Modal Penolakan Cuti */}
+			{rejectTarget && (
+				<Modal
+					open={Boolean(rejectTarget)}
+					onOpenChange={(open) => {
+						if (!open) {
+							setRejectTarget(null);
+							setRejectionReason("");
+						}
+					}}
+					title="Tolak Pengajuan Cuti"
+					description={`Berikan alasan penolakan untuk ${rejectTarget.employee?.name ?? "pegawai ini"} (${rejectTarget.startDate} s/d ${rejectTarget.endDate}).`}
+					footer={
+						<div className="flex items-center gap-2">
+							<Button
+								variant="outline"
+								size="sm"
+								onClick={() => {
+									setRejectTarget(null);
+									setRejectionReason("");
+								}}
+								disabled={rejectMutation.isPending}
+							>
+								Batal
+							</Button>
+							<Button
+								variant="destructive"
+								size="sm"
+								onClick={() => {
+									if (!rejectionReason.trim()) {
+										toast.error("Alasan penolakan wajib diisi");
+										return;
+									}
+									rejectMutation.mutate({
+										id: rejectTarget.id,
+										reason: rejectionReason.trim(),
+									});
+								}}
+								disabled={rejectMutation.isPending || !rejectionReason.trim()}
+							>
+								{rejectMutation.isPending ? "Memproses..." : "Tolak Cuti"}
+							</Button>
+						</div>
+					}
+				>
+					<div className="space-y-2">
+						<label
+							htmlFor="leave-rejection-reason"
+							className="text-xs font-semibold uppercase tracking-wider text-muted-foreground font-mono"
+						>
+							Alasan Penolakan *
+						</label>
+						<Input
+							id="leave-rejection-reason"
+							value={rejectionReason}
+							onChange={(e) => setRejectionReason(e.target.value)}
+							placeholder="Contoh: Jadwal pelayanan sedang padat pada tanggal tersebut"
+						/>
 					</div>
 				</Modal>
 			)}

@@ -17,14 +17,16 @@ case "$DATABASE_URL" in
 		;;
 esac
 
-is_local_redis=0
-if [ "$REDIS_HOST" = "127.0.0.1" ] || [ "$REDIS_HOST" = "localhost" ]; then
-	is_local_redis=1
+if [ -n "${REDIS_URL:-}" ]; then
+	export REDIS_HOST="$REDIS_URL"
 fi
 
-if [ -n "${REDIS_URL:-}" ]; then
-	REDIS_HOST="$REDIS_URL"
-fi
+is_local_redis=0
+case "$REDIS_HOST" in
+	127.0.0.1|localhost|redis://127.0.0.1*|redis://localhost*|rediss://127.0.0.1*|rediss://localhost*)
+		is_local_redis=1
+		;;
+esac
 
 if [ "$is_local_db" -eq 1 ]; then
 	mkdir -p "$PGDATA" /run/postgresql

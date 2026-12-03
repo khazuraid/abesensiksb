@@ -194,6 +194,26 @@ export default function EmployeeForm({
 							placeholder="Contoh: III/b"
 						/>
 					</div>
+
+					{/* WhatsApp Phone (OpenWA) */}
+					<div className="space-y-1.5 md:col-span-2">
+						<label
+							htmlFor="whatsappPhone"
+							className="text-xs font-semibold uppercase tracking-wider text-muted-foreground font-mono"
+						>
+							Nomor WhatsApp (Notifikasi &amp; Bot OpenWA)
+						</label>
+						<Input
+							{...register("whatsappPhone")}
+							id="whatsappPhone"
+							type="tel"
+							placeholder="Contoh: 081234567890 atau 6281234567890"
+						/>
+						<p className="text-[11px] text-muted-foreground">
+							Digunakan untuk notifikasi presensi pribadi, pengingat belum
+							absen, status cuti, dan bot interaktif WA.
+						</p>
+					</div>
 				</div>
 
 				{/* Shift Selection: Roomy Flat Checkbox Group */}

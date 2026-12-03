@@ -16,6 +16,8 @@ type Employee = {
 	name: string;
 	employeeCode: string;
 	biometricId: string | null;
+	whatsappPhone?: string | null;
+	userId?: number | null;
 };
 
 type Device = {
@@ -43,7 +45,15 @@ type ProcessorDeps = {
 		status: AttendanceLogJob["log"]["status"];
 		device: string;
 	}): Promise<void>;
-	emit(event: string, data: unknown): void;
+	notifyWhatsapp?(data: {
+		name: string;
+		time: string;
+		type: "IN" | "OUT";
+		status: AttendanceLogJob["log"]["status"];
+		device: string;
+		whatsappPhone?: string | null;
+	}): Promise<void>;
+	emit(event: string, data: unknown, employeeUserId?: number | null): void;
 	checkpoint?(completedEffects: string[]): Promise<void>;
 };
 
@@ -100,32 +110,52 @@ export async function processAttendanceJob(
 			});
 		}
 	}
+	const formattedTime = new Intl.DateTimeFormat("id-ID", {
+		timeZone: "Asia/Jakarta",
+		dateStyle: "medium",
+		timeStyle: "short",
+	}).format(log.timestamp);
 	effects.push({
 		name: "telegram",
 		run: () =>
 			deps.notify({
 				name: employee?.name || "Unknown",
-				time: new Intl.DateTimeFormat("id-ID", {
-					dateStyle: "medium",
-					timeStyle: "short",
-				}).format(log.timestamp),
+				time: formattedTime,
 				type: log.type,
 				status: log.status,
 				device: device?.name || job.sn,
 			}),
 	});
+	if (deps.notifyWhatsapp) {
+		effects.push({
+			name: "whatsapp",
+			run: () =>
+				deps.notifyWhatsapp!({
+					name: employee?.name || "Unknown",
+					time: formattedTime,
+					type: log.type,
+					status: log.status,
+					device: device?.name || job.sn,
+					whatsappPhone: employee?.whatsappPhone ?? null,
+				}),
+		});
+	}
 	effects.push({
 		name: "socket",
 		run: async () =>
-			deps.emit("attendance:new", {
-				sn: job.sn,
-				...log,
-				employeeName: employee?.name || "Unknown",
-				employee: {
-					name: employee?.name || "Unknown",
-					employeeCode: employee?.employeeCode,
+			deps.emit(
+				"attendance:new",
+				{
+					sn: job.sn,
+					...log,
+					employeeName: employee?.name || "Unknown",
+					employee: {
+						name: employee?.name || "Unknown",
+						employeeCode: employee?.employeeCode,
+					},
 				},
-			}),
+				employee?.userId ?? null,
+			),
 	});
 	await runSideEffects(
 		effects,

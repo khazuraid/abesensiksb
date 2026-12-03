@@ -23,6 +23,15 @@ services:
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
       TELEGRAM_TOKEN: ${TELEGRAM_TOKEN:-}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      OPENWA_ENABLED: ${OPENWA_ENABLED:-false}
+      OPENWA_API_URL: ${OPENWA_API_URL:-http://openwa:8002}
+      OPENWA_API_KEY: ${OPENWA_API_KEY:-}
+      OPENWA_WEBHOOK_SECRET: ${OPENWA_WEBHOOK_SECRET:-}
+      OPENWA_GROUP_ID: ${OPENWA_GROUP_ID:-}
+      OPENWA_REMINDER_TIME: ${OPENWA_REMINDER_TIME:-08:00}
+      OPENWA_CLOCKOUT_REMINDER_TIME: ${OPENWA_CLOCKOUT_REMINDER_TIME:-16:30}
+      ADMS_ALLOWED_IPS: ${ADMS_ALLOWED_IPS:-}
+      ADMS_SHARED_TOKEN: ${ADMS_SHARED_TOKEN:-}
       NODE_ENV: production
       TZ: Asia/Jakarta
     ports:
@@ -42,6 +51,26 @@ services:
       retries: 10
       start_period: 45s
 
+  openwa:
+    container_name: adms-openwa
+    image: openwa/wa-automate:latest
+    restart: unless-stopped
+    profiles: ["whatsapp"]
+    environment:
+      TZ: Asia/Jakarta
+      WA_PORT: 8002
+      WA_API_KEY: ${OPENWA_API_KEY:-}
+      WA_WEBHOOK: http://absensi:8888/webhooks/openwa?secret=${OPENWA_WEBHOOK_SECRET:-}
+      WA_SESSION_ID: adms-wa
+      WA_MULTI_DEVICE: "true"
+      WA_HEADLESS: "true"
+    ports:
+      - "${HOST_OPENWA_PORT:-8002}:8002"
+    networks:
+      - default
+    volumes:
+      - openwa_session:/sessions
+
 networks:
   default:
   coolify:
@@ -55,3 +84,5 @@ volumes:
     name: adms_redis_data
   uploads:
     name: adms_uploads
+  openwa_session:
+    name: adms_openwa_session

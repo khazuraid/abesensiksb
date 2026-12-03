@@ -17,7 +17,9 @@ coverage
 
 # Local database backups
 backups/
-*.sql
+/*.sql
+*.dump
+!packages/database/**/*.sql
 
 # Turbo
 .turbo

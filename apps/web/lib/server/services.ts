@@ -115,6 +115,22 @@ export class UsersService {
 		return user ?? null;
 	}
 
+	async findPublicOne(id: number) {
+		const [user] = await this.db
+			.select({
+				id: schema.users.id,
+				email: schema.users.email,
+				name: schema.users.name,
+				role: schema.users.role,
+				createdAt: schema.users.createdAt,
+				updatedAt: schema.users.updatedAt,
+			})
+			.from(schema.users)
+			.where(eq(schema.users.id, id));
+		if (!user) throw new ApiError(404, "User tidak ditemukan");
+		return user;
+	}
+
 	async findByEmail(email: string) {
 		const [user] = await this.db
 			.select()
@@ -284,6 +300,15 @@ export class AuditService {
 	}
 }
 
+function normalizeWhatsappPhone(raw?: string | null): string | null {
+	if (!raw) return null;
+	const digits = raw.replace(/\D+/g, "");
+	if (!digits) return null;
+	if (digits.startsWith("0")) return `62${digits.slice(1)}`;
+	if (digits.startsWith("8")) return `62${digits}`;
+	return digits;
+}
+
 export class EmployeesService {
 	constructor(private db: Db) {}
 	async findAll(filter: ListFilter = {}) {
@@ -351,10 +376,14 @@ export class EmployeesService {
 	}
 	async create(data: CreateEmployee) {
 		await this.validateShiftIds(data.shiftIds);
+		const payload = {
+			...data,
+			whatsappPhone: normalizeWhatsappPhone(data.whatsappPhone),
+		};
 		return this.db.transaction(async (tx) => {
 			const [result] = await tx
 				.insert(schema.employees)
-				.values(data)
+				.values(payload)
 				.returning();
 			if (result && data.shiftIds?.length) {
 				await this.replaceShiftAssignments(tx, [result.id], data.shiftIds);
@@ -365,10 +394,14 @@ export class EmployeesService {
 	async bulkCreate(data: CreateEmployee[]) {
 		if (!data.length) return [];
 		await this.validateShiftIds(data.flatMap((employee) => employee.shiftIds));
+		const payload = data.map((item) => ({
+			...item,
+			whatsappPhone: normalizeWhatsappPhone(item.whatsappPhone),
+		}));
 		return this.db.transaction(async (tx) => {
 			const inserted = await tx
 				.insert(schema.employees)
-				.values(data)
+				.values(payload)
 				.returning();
 			for (const emp of inserted) {
 				if (emp.shiftIds?.length) {
@@ -380,10 +413,16 @@ export class EmployeesService {
 	}
 	async update(id: number, data: UpdateEmployee) {
 		if (data.shiftIds) await this.validateShiftIds(data.shiftIds);
+		const payload = {
+			...data,
+			...(data.whatsappPhone !== undefined
+				? { whatsappPhone: normalizeWhatsappPhone(data.whatsappPhone) }
+				: {}),
+		};
 		return this.db.transaction(async (tx) => {
 			const [result] = await tx
 				.update(schema.employees)
-				.set({ ...data, updatedAt: new Date() })
+				.set({ ...payload, updatedAt: new Date() })
 				.where(eq(schema.employees.id, id))
 				.returning();
 			if (!result) throw new ApiError(404, `Employee with ID ${id} not found`);
@@ -621,6 +660,14 @@ export class ShiftsService {
 
 export class DevicesService {
 	constructor(private db: Db) {}
+	private maskDevice<T extends { webhookSecret?: string | null }>(
+		device: T,
+	): T {
+		return {
+			...device,
+			webhookSecret: device.webhookSecret ? "********" : device.webhookSecret,
+		};
+	}
 	async findAll(filter: ListFilter = {}) {
 		const pagination = normalizePageParams(filter);
 		const where = filter.search
@@ -640,7 +687,10 @@ export class DevicesService {
 			.select({ count: count() })
 			.from(schema.devices)
 			.where(where);
-		return { data, meta: createPageMeta(total, pagination) };
+		return {
+			data: data.map((item) => this.maskDevice(item)),
+			meta: createPageMeta(total, pagination),
+		};
 	}
 	async findOne(id: number) {
 		const [result] = await this.db
@@ -648,23 +698,27 @@ export class DevicesService {
 			.from(schema.devices)
 			.where(eq(schema.devices.id, id));
 		if (!result) throw new ApiError(404, `Device with ID ${id} not found`);
-		return result;
+		return this.maskDevice(result);
 	}
 	async create(data: CreateDevice) {
 		const [result] = await this.db
 			.insert(schema.devices)
 			.values(data)
 			.returning();
-		return result;
+		return result ? this.maskDevice(result) : result;
 	}
 	async update(id: number, data: UpdateDevice) {
+		const sanitized = { ...data };
+		if (sanitized.webhookSecret === "********") {
+			delete sanitized.webhookSecret;
+		}
 		const [result] = await this.db
 			.update(schema.devices)
-			.set({ ...data, updatedAt: new Date() })
+			.set({ ...sanitized, updatedAt: new Date() })
 			.where(eq(schema.devices.id, id))
 			.returning();
 		if (!result) throw new ApiError(404, `Device with ID ${id} not found`);
-		return result;
+		return this.maskDevice(result);
 	}
 	async remove(id: number) {
 		const [result] = await this.db
@@ -891,8 +945,10 @@ export class AttendanceLogsService {
 		private db: Db,
 		private shiftEngine?: ShiftEngineService,
 	) {}
-	async findAll(filter: AttendanceLogFilter & { employeeId?: number } = {}) {
-		const pagination = normalizePageParams(filter);
+	async findAll(
+		filter: AttendanceLogFilter & { employeeId?: number; all?: boolean } = {},
+	) {
+		const pagination = filter.all ? undefined : normalizePageParams(filter);
 		const conditions: SQL[] = [];
 		if (filter.employeeId)
 			conditions.push(eq(schema.attendanceLogs.employeeId, filter.employeeId));
@@ -961,8 +1017,13 @@ export class AttendanceLogsService {
 			)
 			.where(where);
 		return {
-			data: await query.limit(pagination.limit).offset(pagination.offset),
-			meta: createPageMeta(total, pagination),
+			data: pagination
+				? await query.limit(pagination.limit).offset(pagination.offset)
+				: await query,
+			meta: createPageMeta(
+				total,
+				pagination ?? { page: 1, limit: Math.max(total, 1), offset: 0 },
+			),
 		};
 	}
 	async createCorrection(
@@ -1123,7 +1184,7 @@ export class AttendanceLogsService {
 			EARLY_OUT: "Pulang Cepat",
 			ABSENT: "Alpa",
 		};
-		const result = await this.findAll({ ...filter, page: 1, limit: 10000 });
+		const result = await this.findAll({ ...filter, all: true });
 		for (const row of result.data)
 			sheet.addRow({
 				timestamp: `${timezoneDate(row.timestamp)} ${new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }).format(row.timestamp)}`,
@@ -1757,13 +1818,45 @@ export function buildPublicSelfCheckPayload(input: {
 }
 
 export const DEFAULT_INSTITUTION_NAME = "Puskesmas & Layanan Kesehatan";
-const SECRET_KEYS = new Set(["TELEGRAM_TOKEN", "HOLIDAY_API_KEY"]);
+const SECRET_KEYS = new Set([
+	"TELEGRAM_TOKEN",
+	"HOLIDAY_API_KEY",
+	"OPENWA_API_KEY",
+	"OPENWA_WEBHOOK_SECRET",
+]);
 const SETTING_KEYS = new Set([
 	"INSTITUTION_NAME",
 	"TELEGRAM_TOKEN",
 	"TELEGRAM_CHAT_ID",
 	"TELEGRAM_NOTIFY_ATTENDANCE",
 	"TELEGRAM_NOTIFY_DEVICE_OFFLINE",
+	"OPENWA_ENABLED",
+	"OPENWA_API_URL",
+	"OPENWA_API_KEY",
+	"OPENWA_WEBHOOK_SECRET",
+	"OPENWA_GROUP_ID",
+	"OPENWA_NOTIFY_ATTENDANCE_GROUP",
+	"OPENWA_NOTIFY_ATTENDANCE_EMPLOYEE",
+	"OPENWA_NOTIFY_DEVICE_OFFLINE",
+	"OPENWA_NOTIFY_DAILY_REPORT",
+	"OPENWA_NOTIFY_LEAVE",
+	"OPENWA_NOTIFY_MISSING_CLOCKIN",
+	"OPENWA_REMINDER_TIME",
+	"OPENWA_NOTIFY_MISSING_CLOCKOUT",
+	"OPENWA_CLOCKOUT_REMINDER_TIME",
+	"OPENWA_ANTIBAN_ENABLED",
+	"OPENWA_ANTIBAN_MIN_DELAY_SEC",
+	"OPENWA_ANTIBAN_MAX_DELAY_SEC",
+	"OPENWA_ANTIBAN_MAX_PER_HOUR",
+	"OPENWA_ANTIBAN_MAX_PER_DAY",
+	"OPENWA_ANTIBAN_BATCH_SIZE",
+	"OPENWA_ANTIBAN_BATCH_PAUSE_SEC",
+	"OPENWA_ANTIBAN_RECIPIENT_COOLDOWN_SEC",
+	"OPENWA_ANTIBAN_QUIET_START",
+	"OPENWA_ANTIBAN_QUIET_END",
+	"OPENWA_ANTIBAN_CHECK_NUMBER",
+	"OPENWA_ANTIBAN_TYPING",
+	"OPENWA_ANTIBAN_VARIATION",
 	"HOLIDAY_API_URL",
 	"HOLIDAY_API_KEY",
 	"LEAVE_QUOTA_ANNUAL",
@@ -1833,8 +1926,13 @@ export class HolidaysService {
 			.from(schema.holidays)
 			.where(where);
 		return {
-			data: await query.limit(pagination.limit).offset(pagination.offset),
-			meta: createPageMeta(total, pagination),
+			data: pagination
+				? await query.limit(pagination.limit).offset(pagination.offset)
+				: await query,
+			meta: createPageMeta(
+				total,
+				pagination ?? { page: 1, limit: Math.max(total, 1), offset: 0 },
+			),
 		};
 	}
 	async create(data: CreateHoliday) {
@@ -1902,9 +2000,12 @@ export class HolidaysService {
 		let synced = 0;
 		for (const item of rows as Record<string, unknown>[]) {
 			// BalasAI: { tanggal, keterangan } | api.co.id: { date, name, type, is_national_holiday }
-			const date = (item.tanggal ?? item.date) as string | undefined;
+			const rawDate = (item.tanggal ?? item.date) as string | undefined;
 			const name = (item.keterangan ?? item.name) as string | undefined;
-			if (!date || !name) continue;
+			if (!rawDate || !name) continue;
+			const dateMatch = rawDate.trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+			if (!dateMatch) continue;
+			const date = `${dateMatch[1]}-${dateMatch[2]!.padStart(2, "0")}-${dateMatch[3]!.padStart(2, "0")}`;
 			if (
 				item.is_national_holiday !== undefined &&
 				!item.is_national_holiday &&
@@ -3455,8 +3556,12 @@ export class JaspelService {
 			});
 		return { success: true };
 	}
-	async getDistributions(month: number, year: number, filter: ListFilter = {}) {
-		const pagination = normalizePageParams(filter);
+	async getDistributions(
+		month: number,
+		year: number,
+		filter: ListFilter & { all?: boolean } = {},
+	) {
+		const pagination = filter.all ? undefined : normalizePageParams(filter);
 		const where = and(
 			eq(schema.jaspelDistributions.month, month),
 			eq(schema.jaspelDistributions.year, year),
@@ -3477,7 +3582,7 @@ export class JaspelService {
 				),
 			)
 			.limit(1);
-		const distributions = await this.db
+		const distQuery = this.db
 			.select({
 				id: schema.jaspelDistributions.id,
 				employeeId: schema.jaspelDistributions.employeeId,
@@ -3506,9 +3611,10 @@ export class JaspelService {
 				eq(schema.employees.id, schema.jaspelDistributions.employeeId),
 			)
 			.where(where)
-			.orderBy(asc(schema.employees.name))
-			.limit(pagination.limit)
-			.offset(pagination.offset);
+			.orderBy(asc(schema.employees.name));
+		const distributions = pagination
+			? await distQuery.limit(pagination.limit).offset(pagination.offset)
+			: await distQuery;
 		const [{ count: total = 0 } = { count: 0 }] = await this.db
 			.select({ count: count() })
 			.from(schema.jaspelDistributions)
@@ -3520,7 +3626,10 @@ export class JaspelService {
 		return {
 			fund: fund ?? null,
 			distributions,
-			meta: createPageMeta(total, pagination),
+			meta: createPageMeta(
+				total,
+				pagination ?? { page: 1, limit: Math.max(total, 1), offset: 0 },
+			),
 		};
 	}
 	async calculate(
@@ -3803,10 +3912,7 @@ export class JaspelService {
 			.orderBy(desc(schema.jaspelFunds.year), desc(schema.jaspelFunds.month));
 	}
 	async generateExcel(month: number, year: number) {
-		const data = await this.getDistributions(month, year, {
-			page: 1,
-			limit: 10000,
-		});
+		const data = await this.getDistributions(month, year, { all: true });
 		const fund = data.fund;
 		const workbook = new Workbook();
 		const sheet = workbook.addWorksheet("Jaspel", {
@@ -4428,7 +4534,10 @@ export class AdmsService {
 		rawBody?: string,
 	) {
 		const [device] = await this.db
-			.select({ id: schema.devices.id })
+			.select({
+				id: schema.devices.id,
+				deviceTimezone: schema.devices.deviceTimezone,
+			})
 			.from(schema.devices)
 			.where(
 				deviceId
@@ -4462,26 +4571,47 @@ export class AdmsService {
 					})
 					.filter(([key]) => key),
 			);
+			const ADMS_DATETIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
 			if (fields.cmd === "VERIFY SUM" && fields.attlogsum) {
 				const attlogSum = Number(fields.attlogsum);
 				const startTime = fields.starttime;
 				const endTime = fields.endtime;
-				if (attlogSum > 0 && startTime && endTime) {
-					const attendanceCount = await this.db
-						.select({ count: sql<number>`count(*)::int` })
-						.from(schema.attendanceLogs)
-						.where(
-							and(
-								eq(schema.attendanceLogs.deviceId, device.id),
-								gte(schema.attendanceLogs.timestamp, new Date(startTime)),
-								lte(schema.attendanceLogs.timestamp, new Date(endTime)),
-							),
-						);
-					if (attlogSum > (attendanceCount[0]?.count ?? 0)) {
-						await this.db.insert(schema.deviceCommands).values({
-							deviceId: device.id,
-							command: `DATA QUERY ATTLOG StartTime=${startTime}	EndTime=${endTime}`,
-						});
+				if (
+					Number.isFinite(attlogSum) &&
+					attlogSum > 0 &&
+					startTime &&
+					endTime &&
+					ADMS_DATETIME_RE.test(startTime) &&
+					ADMS_DATETIME_RE.test(endTime)
+				) {
+					const parsedStart = parseDeviceTimestamp(
+						startTime,
+						device.deviceTimezone,
+					);
+					const parsedEnd = parseDeviceTimestamp(
+						endTime,
+						device.deviceTimezone,
+					);
+					if (
+						!Number.isNaN(parsedStart.getTime()) &&
+						!Number.isNaN(parsedEnd.getTime())
+					) {
+						const attendanceCount = await this.db
+							.select({ count: sql<number>`count(*)::int` })
+							.from(schema.attendanceLogs)
+							.where(
+								and(
+									eq(schema.attendanceLogs.deviceId, device.id),
+									gte(schema.attendanceLogs.timestamp, parsedStart),
+									lte(schema.attendanceLogs.timestamp, parsedEnd),
+								),
+							);
+						if (attlogSum > (attendanceCount[0]?.count ?? 0)) {
+							await this.db.insert(schema.deviceCommands).values({
+								deviceId: device.id,
+								command: `DATA QUERY ATTLOG StartTime=${startTime}\tEndTime=${endTime}`,
+							});
+						}
 					}
 				}
 			}
@@ -4522,7 +4652,7 @@ export class AdmsService {
 					timestamp = parseDeviceTimestamp(time, device?.deviceTimezone);
 					const rawType =
 						fields.type ?? fields.Type ?? fields.status ?? fields.Status;
-					type = rawType === "1" ? "OUT" : "IN";
+					type = ["1", "2", "5"].includes(rawType ?? "") ? "OUT" : "IN";
 				} else {
 					const parts = line.split("	");
 					if (parts.length < 3) continue;
@@ -4531,7 +4661,10 @@ export class AdmsService {
 						parts[1]?.trim() ?? "",
 						device?.deviceTimezone,
 					);
-					type = parts[2]?.trim() === "0" ? ("IN" as const) : ("OUT" as const);
+					const rawType = parts[2]?.trim() ?? "0";
+					type = ["1", "2", "5"].includes(rawType)
+						? ("OUT" as const)
+						: ("IN" as const);
 				}
 				if (!pin || Number.isNaN(timestamp.getTime())) continue;
 				let [employee] = await this.db
@@ -4773,14 +4906,55 @@ export class AdmsService {
 	) {
 		const { mkdir, writeFile } = await import("node:fs/promises");
 		const path = await import("node:path");
-		const safeSn = sn.replace(/[^\w.-]/g, "_"),
-			safePin = pin.replace(/[^\w.-]/g, "_"),
-			safeFile = path
-				.basename(fileName || `${Date.now()}.jpg`)
-				.replace(/[^\w.-]/g, "_");
-		const dir = path.join(process.cwd(), "uploads", safeSn, safePin);
+		const MAX_PHOTO_BYTES = Number(process.env.MAX_PHOTO_BYTES) || 5_242_880;
+		if (!data.byteLength || data.byteLength > MAX_PHOTO_BYTES) {
+			throw new ApiError(413, "Photo exceeds size limit");
+		}
+		const isJpeg =
+			data.length >= 3 &&
+			data[0] === 0xff &&
+			data[1] === 0xd8 &&
+			data[2] === 0xff;
+		const isPng =
+			data.length >= 8 &&
+			data[0] === 0x89 &&
+			data[1] === 0x50 &&
+			data[2] === 0x4e &&
+			data[3] === 0x47;
+		const isWebp =
+			data.length >= 12 &&
+			data.subarray(0, 4).toString("ascii") === "RIFF" &&
+			data.subarray(8, 12).toString("ascii") === "WEBP";
+		if (!isJpeg && !isPng && !isWebp) {
+			throw new ApiError(400, "Invalid image format");
+		}
+		const safeSn = sn.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+		const safePin = pin.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+		if (!safeSn || !safePin) {
+			throw new ApiError(400, "Invalid device or PIN identifier");
+		}
+		const allowedExt = new Set([".jpg", ".jpeg", ".png", ".webp"]);
+		const rawBase = path
+			.basename(fileName || `${Date.now()}.jpg`)
+			.replace(/[^a-zA-Z0-9._-]/g, "_");
+		const parsedExt = path.extname(rawBase).toLowerCase();
+		const fallbackExt = isPng ? ".png" : isWebp ? ".webp" : ".jpg";
+		const safeExt = allowedExt.has(parsedExt) ? parsedExt : fallbackExt;
+		const safeStem = (
+			path.basename(rawBase, parsedExt).replace(/^\.+/, "") || `${Date.now()}`
+		).slice(0, 80);
+		const safeFile = `${safeStem}${safeExt}`;
+		const uploadsRoot = path.resolve(process.cwd(), "uploads");
+		const dir = path.resolve(uploadsRoot, safeSn, safePin);
+		const targetFile = path.resolve(dir, safeFile);
+		if (
+			!dir.startsWith(uploadsRoot + path.sep) ||
+			!targetFile.startsWith(dir + path.sep)
+		) {
+			throw new ApiError(400, "Invalid upload path");
+		}
 		await mkdir(dir, { recursive: true });
-		await writeFile(path.join(dir, safeFile), data);
+		await writeFile(targetFile, data);
 		const photoUrl = `/uploads/${safeSn}/${safePin}/${safeFile}`;
 		const [device] = await this.db
 			.select()

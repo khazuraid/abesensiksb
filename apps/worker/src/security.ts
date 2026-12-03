@@ -1,4 +1,6 @@
 import { createHmac } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import jwt from "jsonwebtoken";
 
 export type SocketUser = { userId: number; role: string };
@@ -41,28 +43,85 @@ export function webhookHeaders(
 	return headers;
 }
 
+export function isPrivateOrReservedIp(ip: string): boolean {
+	const normalized = ip.replace(/^\[|\]$/g, "").toLowerCase();
+	const version = isIP(normalized);
+	if (version === 4) {
+		const parts = normalized.split(".").map(Number);
+		const [a = 0, b = 0] = parts;
+		if (a === 0 || a === 10 || a === 127) return true;
+		if (a === 169 && b === 254) return true;
+		if (a === 172 && b >= 16 && b <= 31) return true;
+		if (a === 192 && b === 168) return true;
+		if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+		if (a >= 224) return true; // Multicast & reserved
+		return false;
+	}
+	if (version === 6) {
+		if (normalized === "::" || normalized === "::1") return true;
+		if (normalized.startsWith("::ffff:")) {
+			return isPrivateOrReservedIp(normalized.slice(7));
+		}
+		if (
+			normalized.startsWith("fc") ||
+			normalized.startsWith("fd") ||
+			normalized.startsWith("fe8") ||
+			normalized.startsWith("fe9") ||
+			normalized.startsWith("fea") ||
+			normalized.startsWith("feb") ||
+			normalized.startsWith("ff")
+		) {
+			return true;
+		}
+		return false;
+	}
+	return true;
+}
+
 export function isSafeWebhookUrl(urlString: string): boolean {
 	try {
 		const parsed = new URL(urlString);
 		if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
 			return false;
-		const hostname = parsed.hostname.toLowerCase();
+		const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
 		if (
+			!hostname ||
 			hostname === "localhost" ||
-			hostname === "127.0.0.1" ||
-			hostname === "0.0.0.0" ||
-			hostname === "::1" ||
-			hostname === "169.254.169.254" ||
+			hostname.endsWith(".localhost") ||
 			hostname.endsWith(".internal") ||
-			hostname.endsWith(".local") ||
-			hostname.startsWith("10.") ||
-			hostname.startsWith("192.168.") ||
-			/^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(hostname)
+			hostname.endsWith(".local")
 		) {
 			return false;
 		}
+		if (isIP(hostname) !== 0) {
+			return !isPrivateOrReservedIp(hostname);
+		}
+		// Reject single-label internal Docker/container service names
+		if (!hostname.includes(".")) return false;
 		return true;
 	} catch {
 		return false;
+	}
+}
+
+export async function assertSafeWebhookTarget(
+	urlString: string,
+): Promise<void> {
+	if (!isSafeWebhookUrl(urlString)) {
+		throw new Error(`Blocked unsafe webhook URL: ${urlString}`);
+	}
+	const parsed = new URL(urlString);
+	const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
+	if (isIP(hostname) !== 0) return;
+	const records = await lookup(hostname, { all: true });
+	if (!records.length) {
+		throw new Error(`Webhook host could not be resolved: ${hostname}`);
+	}
+	for (const record of records) {
+		if (isPrivateOrReservedIp(record.address)) {
+			throw new Error(
+				`Blocked webhook target resolving to private IP: ${hostname}`,
+			);
+		}
 	}
 }

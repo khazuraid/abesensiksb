@@ -34,7 +34,16 @@ function enforceRequestSecurity(request: NextRequest) {
 	const contentLength = Number(request.headers.get("content-length") || 0);
 	if (contentLength > MAX_JSON_BYTES)
 		throw new ApiError(413, "Request body too large");
-	const origin = request.headers.get("origin");
+	const originHeader = request.headers.get("origin");
+	const refererHeader = request.headers.get("referer");
+	let origin = originHeader;
+	if (!origin && refererHeader) {
+		try {
+			origin = new URL(refererHeader).origin;
+		} catch {
+			throw new ApiError(403, "Invalid request origin");
+		}
+	}
 	if (!origin) return;
 	const rawHost = request.headers.get("host") || "";
 	const isLocalHost = /^(\d+\.\d+\.\d+\.\d+|localhost)(:\d+)?$/.test(rawHost);
@@ -74,11 +83,16 @@ export function parseWith<T>(schema: ZodType<T>, value: unknown): T {
 
 async function readBody(request: NextRequest): Promise<unknown> {
 	if (!["POST", "PUT", "PATCH"].includes(request.method)) return undefined;
-	if (!request.headers.get("content-type")?.includes("application/json")) {
-		return request.arrayBuffer();
+	const buffer = await request.arrayBuffer();
+	if (buffer.byteLength > MAX_JSON_BYTES) {
+		throw new ApiError(413, "Request body too large");
 	}
+	if (!request.headers.get("content-type")?.includes("application/json")) {
+		return buffer;
+	}
+	if (buffer.byteLength === 0) return undefined;
 	try {
-		return await request.json();
+		return JSON.parse(Buffer.from(buffer).toString("utf8"));
 	} catch {
 		throw new ApiError(400, "Invalid JSON body");
 	}

@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import type { NextRequest } from "next/server";
 import { handle } from "@/lib/server/api";
 import { adms } from "@/lib/server/container";
@@ -11,7 +12,31 @@ function text(value: string, status = 200) {
 	});
 }
 
+function isAdmsRequestAllowed(request: NextRequest): boolean {
+	const allowedIps = (process.env.ADMS_ALLOWED_IPS || "")
+		.split(",")
+		.map((value) => value.trim())
+		.filter(Boolean);
+	if (allowedIps.length > 0 && !allowedIps.includes(ip(request))) {
+		return false;
+	}
+	const requiredToken = process.env.ADMS_SHARED_TOKEN?.trim();
+	if (requiredToken) {
+		const provided =
+			request.headers.get("x-adms-token") ??
+			request.nextUrl.searchParams.get("token") ??
+			"";
+		const a = Buffer.from(requiredToken, "utf8");
+		const b = Buffer.from(provided, "utf8");
+		if (a.length !== b.length || !timingSafeEqual(a, b)) return false;
+	}
+	return true;
+}
+
 async function authorize(request: NextRequest) {
+	if (!isAdmsRequestAllowed(request)) {
+		return { sn: "unknown", device: null, blocked: true as const };
+	}
 	const sn = request.nextUrl.searchParams.get("SN") ?? "unknown";
 	const device =
 		sn === "unknown"
